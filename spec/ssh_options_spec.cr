@@ -41,8 +41,12 @@ class SshOptionsTest < Minitest::Test
     refute SshOptions.new.argv.includes?("BatchMode=yes")
   end
 
-  def test_accepts_a_zero_connect_timeout
-    assert_equal ["ssh", "-o", "ConnectTimeout=0"], SshOptions.new(connect_timeout: 0).argv
+  # Zero is not the absent option to ssh: `-o ConnectTimeout=0` means "wait
+  # forever", so the field's "0 is ssh's own default" promise is kept by
+  # leaving the option out rather than by spelling it with a zero.
+  def test_a_zero_connect_timeout_omits_the_option
+    assert_equal ["ssh"], SshOptions.new(connect_timeout: 0).argv
+    refute SshOptions.new(connect_timeout: 0).argv.any?(&.includes?("ConnectTimeout"))
   end
 
   def test_rejects_a_port_outside_the_range
@@ -57,6 +61,24 @@ class SshOptionsTest < Minitest::Test
   def test_rejects_an_empty_or_option_shaped_program
     assert_raises(ArgumentError) { SshOptions.new(program: "").argv }
     assert_raises(ArgumentError) { SshOptions.new(program: "-ssh").argv }
+  end
+
+  # The core splits the program word on whitespace and the splice replaces only
+  # the first result, so a space would move the host out of place rather than
+  # survive as one path. It is refused here instead of being handed on.
+  def test_rejects_a_program_with_a_space
+    error = assert_raises(ArgumentError) do
+      SshOptions.new(program: "/opt/my tools/ssh").argv
+    end
+
+    assert_includes error.message.to_s, "extra_args"
+  end
+
+  # An empty word is not an option, and ssh stops its own option parsing at the
+  # first non-option word: it would become the destination host.
+  def test_rejects_an_empty_extra_args_word
+    assert_raises(ArgumentError) { SshOptions.new(extra_args: [""]).argv }
+    assert_raises(ArgumentError) { SshOptions.new(extra_args: ["-C", ""]).argv }
   end
 
   def test_rejects_an_empty_value_that_would_eat_the_next_word

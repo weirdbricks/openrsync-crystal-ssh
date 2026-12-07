@@ -33,17 +33,22 @@ a peer that will not go):
 - **The ssh invocation.** `-p`, `-l`, `-i`, `-o` values, batch mode, connect
   timeout, and an escape hatch for options with no field of their own, all in a
   fixed order in front of the host. Every element is our own argv, exec'd
-  without a shell, so a path with a space stays one path.
+  without a shell, so a path with a space stays one path. The one exception is
+  the program itself, which must be exactly one word (the core splits it like
+  an `-e` command): point a symlink or a wrapper at a spaced path instead.
 - **The remote command line stays the core's.** `ServerArgs` still decides the
   `--server`/`--sender` flags, the shared flags and the quoting of the paths a
   remote login shell will split.
 - **stderr is drained, not left to fill.** ssh writes warnings about keys and
   known hosts while the transfer is busy; a pipe nobody reads would stop ssh
   writing. The bytes go into a bounded copy (`stderr_text`, `stderr_dropped`)
-  and, if asked, out to a live sink.
+  and, if asked, out to a live sink. Those bytes are the peer's own words, so
+  treat them as untrusted display and log content.
 - **ssh's own failure has its own name.** Status 255 means ssh never got a
   session, and `Transport.connect` turns that into `ConnectionFailure` with
-  ssh's stderr inside it, instead of a bare end of stream.
+  ssh's stderr inside it, instead of a bare end of stream. A peer that ran the
+  remote command and then died with any other status is `RemoteFailure`, again
+  with ssh's stderr, so a dead peer is never just an end of stream.
 
 ## Usage
 
@@ -75,7 +80,8 @@ end
 (`status`, `stderr`, `stderr_dropped`), and it closes the child even when the
 block raises. A caller that wants to drive the session itself can use
 `Transport.open`: it starts ssh on the built argv and returns the stream, and
-the caller runs `Handshake.client` before its first write.
+the caller runs `Handshake.client` before its first write. The caller then owns
+that child and must call `close` on every path: there is no finalizer.
 
 How ssh is invoked is a separate record, so the remote command line is never
 confused with the way it is carried:
@@ -95,9 +101,11 @@ OpenRsyncCrystalSsh::Transport.connect(options, :sender, host: "example.org",
 
 ## Requirements
 
-Crystal >= 1.20.0, and `ssh` on `PATH` (or named by `Options#program`). The
+Crystal >= 1.21.0, and `ssh` on `PATH` (or named by `Options#program`). The
 test suite spawns stock `rsync` as the reference peer, so it must be on `PATH`
-too.
+too. The core dependency is tracked at `branch: main` and pinned by
+`shard.lock`, so `shards install` keeps the two in step; `shards update` moves
+the core.
 
 ## Commands
 

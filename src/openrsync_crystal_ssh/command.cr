@@ -32,9 +32,13 @@ module OpenRsyncCrystalSsh
               verbose : Int32 = 0) : Array(String)
       # The core decides the order of the ssh words, the host and the remote
       # words (and whether it is safe to add `--` before the host), so it is
-      # given the program name and the replacement happens afterwards. Only
-      # the program word is ours to expand: nothing before the host splits on
-      # whitespace down there.
+      # given the program name and the replacement happens afterwards. That
+      # splice is exact only because the program is exactly one word: the core
+      # splits `ssh_prog` on spaces and tabs, the way openrsync splits an `-e`
+      # command, so a spaced program would arrive as two core words and
+      # `argv[0, 1] = ...` would leave the second fragment sitting where the
+      # host belongs. `Options#argv` refuses a spaced program for that reason,
+      # and it is called below before the result can escape.
       core = rsync.copy_with(ssh_prog: ssh.program)
       argv = OpenRsyncCrystalCore::ServerArgs.build(core, mode,
         sources: sources, sink: sink, host: host, verbose: verbose)

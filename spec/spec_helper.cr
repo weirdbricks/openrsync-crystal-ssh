@@ -19,7 +19,10 @@ module TreeAssertions
     entries = {} of String => String
     prefix = root.ends_with?("/") ? root : "#{root}/"
 
-    Dir.glob("#{prefix}**/*").sort!.each do |path|
+    # `DotFiles` on top of the platform default: a tree comparison that skipped
+    # dotfiles would pass two trees that differ only in a `.`-prefixed entry.
+    hidden = File::MatchOptions.glob_default | File::MatchOptions::DotFiles
+    Dir.glob("#{prefix}**/*", match: hidden).sort!.each do |path|
       relative = path[prefix.size..]
       entries[relative] =
         if File.symlink?(path)

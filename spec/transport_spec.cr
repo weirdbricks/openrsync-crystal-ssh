@@ -1,15 +1,39 @@
 require "./spec_helper"
 
 class TransportTest < Minitest::Test
+  # A sink that is gone as soon as it is written to, standing in for a full
+  # disk or a closed terminal.
+  class FailingSink < IO
+    def read(slice : Bytes) : Int32
+      raise IO::Error.new("the sink is unreadable")
+    end
+
+    def write(slice : Bytes) : Nil
+      raise IO::Error.new("the sink is gone")
+    end
+  end
+
+  # The same, for a sink that fails outside the `IO` error hierarchy: the
+  # mirror is only diagnostics, so no failure of it may end the drain, and a
+  # raise that escaped would land in the spawned fiber instead.
+  class ExplodingSink < IO
+    def read(slice : Bytes) : Int32
+      raise RuntimeError.new("the sink is unreadable")
+    end
+
+    def write(slice : Bytes) : Nil
+      raise RuntimeError.new("the sink exploded")
+    end
+  end
+
   def test_round_trips_bytes_through_the_child
     transport = OpenRsyncCrystalSsh::Transport.new(["cat"])
     transport.write("hello".to_slice)
     transport.close_write
 
-    buffer = Bytes.new(16)
-    read = transport.read(buffer)
-
-    assert_equal "hello", String.new(buffer[0, read])
+    # A single read is allowed to return less than is available, so the whole
+    # echo is read to the end rather than assuming one read holds it all.
+    assert_equal "hello", transport.gets_to_end
     assert_equal 0, transport.finish(5.seconds)
     transport.close
   end
@@ -73,6 +97,41 @@ class TransportTest < Minitest::Test
     assert_equal 1024, transport.stderr_text.size
     assert transport.stderr_dropped > 0
     transport.close
+  end
+
+  # A sink that raises must not be allowed to stop the drain: if it did, ssh's
+  # stderr pipe would fill and ssh would block writing it while the protocol is
+  # still running. The bytes still land in the bounded copy, and the drain keeps
+  # consuming until the pipe really closes.
+  def test_a_failing_stderr_sink_does_not_wedge_the_drain
+    transport = OpenRsyncCrystalSsh::Transport.new(
+      ["sh", "-c", "yes y | head -c 204800 >&2"],
+      stderr_sink: FailingSink.new, stderr_limit: 1024)
+    transport.close_write
+
+    assert_equal 0, transport.finish(10.seconds)
+    assert_equal 1024, transport.stderr_text.size
+    assert transport.stderr_dropped > 0
+    transport.close
+  end
+
+  def test_a_sink_failure_outside_io_does_not_wedge_the_drain
+    transport = OpenRsyncCrystalSsh::Transport.new(
+      ["sh", "-c", "yes y | head -c 204800 >&2"],
+      stderr_sink: ExplodingSink.new, stderr_limit: 1024)
+    transport.close_write
+
+    assert_equal 0, transport.finish(10.seconds)
+    assert_equal 1024, transport.stderr_text.size
+    transport.close
+  end
+
+  # A negative limit has to be refused before ssh is spawned, so a bad
+  # argument never leaves an unreaped child behind.
+  def test_rejects_a_negative_stderr_limit_before_spawning
+    assert_raises(ArgumentError) do
+      OpenRsyncCrystalSsh::Transport.new(["sleep", "30"], stderr_limit: -1)
+    end
   end
 
   def test_finish_kills_a_wedged_child

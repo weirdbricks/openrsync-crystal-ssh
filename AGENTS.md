@@ -31,8 +31,10 @@ It is not a native SSH client. It spawns the system `ssh`, the way
   component `ssh`), matching `fargs_is_ssh()`. Do not duplicate that test.
 - **A hostile ssh or remote is not a crash.** Status 255 is ssh's own failure
   and is reported as `ConnectionFailure` with ssh's stderr, never as a bare
-  end of stream. Stderr is drained from the first moment, so a chatty child
-  cannot fill the pipe and stop the peer writing.
+  end of stream. A peer that ran the command and then died with any other
+  nonzero status is `RemoteFailure`, again with ssh's stderr. Stderr is
+  drained from the first moment, so a chatty child cannot fill the pipe and
+  stop the peer writing.
 - **No `# ameba:disable`, no exclusions.** The hook enforces this.
 
 ## Commands
@@ -98,11 +100,15 @@ sshd is needed.
   remote-shell command on spaces and tabs and, on an empty token, steps past a
   byte of the next argument (the bug the core's `ServerArgs` documents). Here
   ssh is built from validated argv elements, so an empty value that would let
-  the next word be read as an option or as the host is refused up front.
+  the next word be read as an option or as the host is refused up front. The
+  program is one word for the same reason: the core splits it like the `-e`
+  string, so a spaced program would shift the host out of place.
 
 - **A dead ssh is named.** openrsync takes `MAX()` of the transfer's status
   and the child's. This shard keeps both apart: `Outcome#status` is ssh's, and
-  `ConnectionFailure` says the session never started.
+  the error classes say who died: `ConnectionFailure` for a session that never
+  started (255), `RemoteFailure` for a command that ran and then failed with
+  another status.
 
 - **A wrapper is allowed.** openrsync only recognises the program named
   exactly `ssh` for the `-4`/`-6` family flag. That is kept, and a wrapper

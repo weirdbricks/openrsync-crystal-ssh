@@ -9,7 +9,7 @@ description: |
 authors:
   - Weirdbricks Contributors
 
-crystal: ">= 1.20.0"
+crystal: ">= 1.21.0"
 
 license: ISC
 

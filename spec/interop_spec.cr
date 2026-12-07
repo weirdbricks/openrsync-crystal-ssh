@@ -113,6 +113,96 @@ class InteropTest < Minitest::Test
     end
   end
 
+  # A peer that connects but never answers the opening exchange has to be
+  # bounded by the caller's timeout, or a build that regresses this would hang
+  # the suite rather than fail. `sleep 30` also ignores a closed stdin, so this
+  # checks that the deadline bounds the teardown too, not just the read: the
+  # child only goes because the failure path kills it within the budget.
+  #
+  # The stream's own read deadline is what the wire applies here, so the
+  # failure arrives as the core's timeout error ("timed out reading ... from
+  # the peer"); what matters is that it is a timeout and the call returns.
+  def test_the_handshake_is_bounded_by_the_connect_timeout
+    with_trees do |source, dest|
+      options = transfer_options
+      started = Time.instant
+      error = assert_raises(OpenRsyncCrystalCore::Error) do
+        OpenRsyncCrystalSsh::Transport.connect(options, :sender,
+          host: "example.org", ssh: stand_in("sleep 30"), sink: dest,
+          timeout: 200.milliseconds) do |session|
+          Core::Sender.new(session, options, ["#{source}/"]).run
+        end
+      end
+      elapsed = Time.instant - started
+
+      assert_includes error.message.to_s, "timed out"
+      assert elapsed < 5.seconds, "the deadline did not bound the call"
+    end
+  end
+
+  # A peer that exits with a status other than ssh's own failure code during
+  # the handshake is still a dead transport, and its stderr carries the reason,
+  # so it is named as a RemoteFailure instead of surfacing as a bare end of
+  # stream.
+  def test_a_non_255_peer_death_during_the_handshake_is_named
+    with_trees do |source, dest|
+      options = transfer_options
+      error = assert_raises(OpenRsyncCrystalSsh::RemoteFailure) do
+        OpenRsyncCrystalSsh::Transport.connect(options, :sender,
+          host: "example.org", ssh: stand_in(%q(echo "gone" >&2; exit 7)),
+          sink: dest) do |session|
+          Core::Sender.new(session, options, ["#{source}/"]).run
+        end
+      end
+
+      assert_equal 7, error.status
+      assert_includes error.stderr, "gone"
+      assert_includes error.message.to_s, "gone"
+    end
+  end
+
+  # A peer that answers the opening exchange and only then dies is the case a
+  # bare `yield` used to lose: the block's read hits end of stream and the
+  # reason on ssh's stderr is discarded. The stand-in reads the client's four
+  # version bytes with `head -c 4`, echoes them straight back as its own
+  # version (so the value is whatever the core sent, and no byte order has to
+  # be assumed here), writes four NUL seed bytes, then says why and dies. That
+  # leaves the handshake complete and the stream dead exactly when the block
+  # reads, which is the mid-transfer death under test.
+  MID_SESSION_DEATH = %q(head -c 4; printf '\000\000\000\000'; echo "gone" >&2; exit STATUS)
+
+  def test_a_mid_session_ssh_death_is_a_connection_failure
+    death = MID_SESSION_DEATH.gsub("STATUS", "255")
+    with_trees do |_, dest|
+      options = transfer_options
+      error = assert_raises(OpenRsyncCrystalSsh::ConnectionFailure) do
+        OpenRsyncCrystalSsh::Transport.connect(options, :sender,
+          host: "example.org", ssh: stand_in(death), sink: dest) do |session|
+          session.wire.read_int
+        end
+      end
+
+      assert_equal 255, error.status
+      assert_includes error.stderr, "gone"
+    end
+  end
+
+  def test_a_mid_session_non_255_death_is_a_remote_failure
+    death = MID_SESSION_DEATH.gsub("STATUS", "7")
+    with_trees do |_, dest|
+      options = transfer_options
+      error = assert_raises(OpenRsyncCrystalSsh::RemoteFailure) do
+        OpenRsyncCrystalSsh::Transport.connect(options, :sender,
+          host: "example.org", ssh: stand_in(death), sink: dest) do |session|
+          session.wire.read_int
+        end
+      end
+
+      assert_equal 7, error.status
+      assert_includes error.stderr, "gone"
+    end
+  end
+
   # A real host is not available to CI, so this runs only when the operator
   # names one. It covers exactly the Phase 1b check: push and pull against
   # stock rsync on a remote machine over ssh.
@@ -197,7 +287,10 @@ class InteropTest < Minitest::Test
   private def contents(root : String) : Hash(String, String)
     prefix = root.ends_with?("/") ? root : "#{root}/"
     entries = {} of String => String
-    Dir.glob("#{prefix}**/*").sort!.each do |path|
+    # Dotfiles count too: two trees that differ only in a `.`-prefixed entry
+    # must not compare equal.
+    hidden = File::MatchOptions.glob_default | File::MatchOptions::DotFiles
+    Dir.glob("#{prefix}**/*", match: hidden).sort!.each do |path|
       relative = path[prefix.size..]
       entries[relative] =
         if File.symlink?(path)
@@ -211,11 +304,26 @@ class InteropTest < Minitest::Test
     entries
   end
 
+  # Removes the remote scratch directory. `ssh.argv` already starts with the
+  # program, so only the words after it are passed on; passing the whole argv
+  # would make ssh read a second copy of the program name as the host and send
+  # the cleanup to the wrong place. The path is a remote word: ssh joins the
+  # remaining words with spaces and the remote login shell splits them again,
+  # so it is single-quoted here to reach that shell as one word that does not
+  # expand, even when a base from OPENRSYNC_SSH_PATH holds a space or a
+  # metacharacter.
   private def cleanup_remote(ssh : SshOptions, host : String, path : String) : Nil
-    ::Process.run(ssh.program, ssh.argv + [host, "rm", "-rf", path],
+    ::Process.run(ssh.program, ssh.argv[1..] + [host, "rm", "-rf", shell_quote(path)],
       output: ::Process::Redirect::Close, error: ::Process::Redirect::Close)
   rescue
     # Best effort: a host that refuses the cleanup is not a test failure.
+  end
+
+  # Single-quotes a word for the remote login shell, so the shell passes it
+  # through literally. An embedded single quote is closed, escaped and reopened,
+  # which is the only way to put one inside a single-quoted shell word.
+  private def shell_quote(word : String) : String
+    "'#{word.gsub("'", "'\\''")}'"
   end
 
   private def with_trees(&)

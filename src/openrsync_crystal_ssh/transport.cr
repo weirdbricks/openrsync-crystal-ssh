@@ -3,10 +3,19 @@ require "openrsync-crystal-core/openrsync_crystal_core"
 module OpenRsyncCrystalSsh
   # What one ssh-carried session left behind when it ended.
   record Outcome,
-    # ssh's exit status. 0 means both ssh and the remote rsync were happy.
+    # ssh's exit status. 0 means both ssh and the remote rsync were happy. A
+    # -1 is not a status ssh chose: it is what a wait reports when ssh was
+    # killed after `Transport.connect`'s deadline ran out, and also what a
+    # death on a signal reads as, because neither is a normal exit.
     status : Int32,
 
-    # What ssh said on stderr, capped at `Transport::STDERR_LIMIT`.
+    # What ssh said on stderr, capped at `Transport::STDERR_LIMIT`. These are
+    # ssh's and the remote's own words, so treat them as untrusted display and
+    # log content: they can carry terminal escape sequences or lines crafted to
+    # forge a log entry. The value can also be short at the tail: when a
+    # process ssh left behind still holds the stderr pipe, teardown gives up
+    # after `Transport::DRAIN_JOIN` and the bytes that had not yet arrived are
+    # not kept.
     stderr : String,
 
     # Bytes ssh wrote past that cap and that were therefore not kept.
@@ -65,15 +74,31 @@ module OpenRsyncCrystalSsh
     @closed : Bool
     @drain_joined : Bool
 
-    # Starts ssh on *command*, the argv `Command.build` produced. `stderr_sink`
-    # receives every stderr byte as it arrives, for a caller that wants to show
-    # ssh's warnings while the transfer runs; the bounded copy is kept either
-    # way.
+    # Starts ssh on *command*, the argv `Command.build` produced.
+    #
+    # `stderr_sink` receives every stderr byte as it arrives, for a caller
+    # that wants to show ssh's warnings while the transfer runs; the bounded
+    # copy is kept either way. What the sink gets is ssh's and the remote's own
+    # stderr, which is untrusted display and log content (it can carry terminal
+    # escape sequences or lines crafted to forge a log entry), so a caller that
+    # shows or records it is responsible for sanitising it. A failure in the
+    # sink is deliberately ignored rather than propagated: the drain has to
+    # keep taking bytes or a chatty child would fill its stderr pipe and stop
+    # writing the protocol, so a sink that raises is disabled after its first
+    # failure and the bytes still go into the bounded copy. A slow sink
+    # therefore throttles ssh, exactly as a slow reader of the pipe would.
+    #
+    # There is no finalizer. A caller that starts a transport with `new` or
+    # with `Transport.open` must call #close on every path, a raised exception
+    # included, or the ssh child is left unreaped; `Transport.connect` already
+    # guarantees this for the callers that use it.
     def initialize(@command : Array(String), *,
                    stderr_limit : Int32 = STDERR_LIMIT,
                    stderr_sink : IO? = nil)
-      @child = OpenRsyncCrystalCore::Transport::Child.new(@command)
+      # Built, and so validated, before anything is spawned: a negative
+      # `stderr_limit` has to raise ArgumentError with no child to clean up.
       @capture = Capture.new(stderr_limit, stderr_sink)
+      @child = OpenRsyncCrystalCore::Transport::Child.new(@command)
       @drained = Channel(Nil).new(1)
       @status = nil
       @closed = false
@@ -101,6 +126,16 @@ module OpenRsyncCrystalSsh
     # exchange and yields the core session to the block. Afterwards the writing
     # side is closed, ssh is reaped and its status is reported; the stream is
     # closed whether the block returned or raised.
+    #
+    # `timeout` bounds the handshake and the teardown: a peer that connects but
+    # never answers the opening exchange, or one that will not go when its
+    # writing side closes, cannot hold the call past this span. It is not a
+    # deadline on the block itself, because the transfer can legitimately run
+    # for as long as it has data to move; a caller that wants one sets
+    # `session.wire.timeout` itself inside the block. A stream failure raised
+    # anywhere, during the handshake or in the block, is turned into the
+    # library's own error for a dead ssh (`ConnectionFailure` or
+    # `RemoteFailure`) rather than surfacing as a bare end of stream.
     def self.connect(rsync : OpenRsyncCrystalCore::Options,
                      mode : Symbol,
                      *,
@@ -117,10 +152,18 @@ module OpenRsyncCrystalSsh
       begin
         session = OpenRsyncCrystalCore::Session.new(OpenRsyncCrystalCore::Wire.new(transport))
         negotiate(transport, session, timeout)
-        yield session
+        # Only a stream failure is the transport's to explain, so only that is
+        # classified against ssh's death; anything else the block raises is the
+        # caller's own failure and must reach them untouched. The `ensure`
+        # below still closes the child on that path.
+        begin
+          yield session
+        rescue ex : IO::Error
+          raise died(transport, timeout, ex)
+        end
         transport.close_write
-        transport.finish(timeout)
-        Outcome.new(transport.status || -1, transport.stderr_text, transport.stderr_dropped)
+        code = transport.finish(timeout)
+        Outcome.new(code, transport.stderr_text, transport.stderr_dropped)
       ensure
         transport.close
       end
@@ -133,26 +176,62 @@ module OpenRsyncCrystalSsh
     # end of file. Either end of the exchange can find the child gone: the
     # first write fails when ssh never started at all, the read when it exited
     # before answering.
+    #
+    # The read deadline is applied for the duration of the exchange only, so a
+    # remote that connects but never writes its version and seed cannot block
+    # the caller for ever; it is cleared once the exchange succeeds so the
+    # block that follows runs without the caller's handshake budget hanging
+    # over a long transfer.
     private def self.negotiate(transport : Transport,
                                session : OpenRsyncCrystalCore::Session,
                                timeout : Time::Span) : Nil
-      OpenRsyncCrystalCore::Handshake.client(session)
+      session.wire.timeout = timeout
+      begin
+        OpenRsyncCrystalCore::Handshake.client(session)
+      ensure
+        session.wire.timeout = nil
+      end
     rescue ex : IO::Error
+      raise died(transport, timeout, ex)
+    rescue ex : OpenRsyncCrystalCore::Error
+      # While the handshake is still reading raw bytes the wire turns a stream
+      # deadline into its own timeout error, so a peer that connects but never
+      # answers arrives here as a core error rather than an IO::TimeoutError.
+      # That is the transport's own hang, not the peer's answer. A protocol
+      # error, by contrast, is what the peer said, so it is left to propagate.
+      raise ex if ex.is_a?(OpenRsyncCrystalCore::ProtocolError)
+
       raise died(transport, timeout, ex)
     end
 
     # Collects a dead ssh and decides what the caller sees: a
-    # `ConnectionFailure` naming ssh's reason, or the original failure when it
-    # is not ssh that died.
+    # `ConnectionFailure` naming ssh's reason when the status is ssh's own
+    # failure code, a `RemoteFailure` when ssh lived long enough to run the
+    # command but the peer exited with some other status, or the original
+    # failure when it is not ssh that died.
+    #
+    # Closing the writing side can itself raise when a buffered write reaches a
+    # peer that is already gone; that failure is dropped rather than allowed to
+    # mask the one that got us here.
     private def self.died(transport : Transport,
                           timeout : Time::Span,
-                          failure : IO::Error) : Exception
-      transport.close_write
+                          failure : Exception) : Exception
+      begin
+        transport.close_write
+      rescue IO::Error
+        # The peer is gone; there is nothing left to flush and its reason is
+        # already in hand.
+      end
       status = transport.finish(timeout)
       stderr = transport.stderr_text
-      return failure unless status == SSH_FAILURE
+      # A status of -1 is a wait that killed a still-live ssh after the
+      # deadline, or a death on a signal: not an answer the peer gave, so the
+      # original failure is the better description. Exit 0 with a stream
+      # failure is a protocol error, not the transport's to explain either.
+      return failure if status <= 0
+      return ConnectionFailure.new("ssh failed with status #{status}: #{stderr.strip}", status, stderr) if status == SSH_FAILURE
 
-      ConnectionFailure.new("ssh failed with status #{status}: #{stderr.strip}", status, stderr)
+      RemoteFailure.new("remote command failed with status #{status}: #{stderr.strip}", status, stderr)
     end
 
     def read(slice : Bytes) : Int32
@@ -189,17 +268,30 @@ module OpenRsyncCrystalSsh
     end
 
     # What ssh said on stderr so far, capped at the limit this transport was
-    # built with.
+    # built with. The bytes are ssh's and the remote's own words, so they are
+    # untrusted display and log content (terminal escape sequences, lines
+    # crafted to forge a log entry) and a caller that shows or records them is
+    # responsible for sanitising them.
+    #
+    # The capture is filled by the drain fiber and read here with no lock: it
+    # is safe on the default single-thread scheduler, where this read can only
+    # land between the drain's steps, but not across threads. Moving the
+    # transport between threads needs external synchronisation.
     def stderr_text : String
       @capture.to_s
     end
 
-    # Bytes ssh wrote past that cap, and which were not kept.
+    # Bytes ssh wrote past that cap, and which were not kept. Read without a
+    # lock like #stderr_text: safe on the default scheduler, not across
+    # threads.
     def stderr_dropped : Int64
       @capture.dropped
     end
 
-    # ssh's exit status, once a wait or a finish has seen it.
+    # ssh's exit status, once a wait or a finish has seen it. A -1 is not a
+    # status ssh chose: it is what a wait reports when ssh was killed after the
+    # deadline ran out, and also what a death on a signal reads as, since
+    # neither is a normal exit.
     def status : Int32?
       @status
     end
@@ -279,6 +371,10 @@ module OpenRsyncCrystalSsh
     # Collects ssh's stderr into a bounded copy and, when a sink was given,
     # forwards each piece as it arrives so a terminal can show ssh's warnings
     # while the transfer runs. Write-only: it is the far end of an `IO.copy`.
+    #
+    # It is written by the transport's single drain fiber and read only from
+    # the transport's own methods, so it is not synchronised: that is safe on
+    # the default single-thread scheduler, but not across threads.
     class Capture < IO
       getter limit : Int32
       getter dropped : Int64
@@ -297,10 +393,26 @@ module OpenRsyncCrystalSsh
         keep = Math.min(@limit - @buffer.size, slice.size)
         @buffer.write(slice[0, keep]) if keep > 0
         @dropped += slice.size - keep
-        if sink = @sink
-          sink.write(slice)
-          sink.flush
-        end
+        write_sink(slice)
+      end
+
+      # Forwards a piece to the live sink, or drops the sink on its first
+      # failure. A sink that raises (a full disk, a closed terminal) must not
+      # stop the drain: if it did, ssh's stderr pipe would fill and ssh would
+      # block writing it while the protocol is still running. The bytes are
+      # still captured in the bounded buffer and counted as dropped past it, so
+      # only the live mirror is lost.
+      private def write_sink(slice : Bytes) : Nil
+        sink = @sink
+        return if sink.nil?
+
+        sink.write(slice)
+        sink.flush
+      rescue
+        # Any failure, not just a broken pipe: the sink is only a mirror of
+        # diagnostics, and none of its failures are worth wedging the drain
+        # for or surfacing through the spawned fiber.
+        @sink = nil
       end
 
       def read(slice : Bytes) : Int32

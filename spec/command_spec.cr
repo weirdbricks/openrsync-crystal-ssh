@@ -71,6 +71,16 @@ class CommandTest < Minitest::Test
     assert_raises(Core::Error) { build(host: "-oProxyCommand=evil", sink: "/d") }
   end
 
+  # The program reaches the core as `ssh_prog`, which is split on whitespace and
+  # then spliced out for the full ssh argv. A spaced program would become two
+  # core words, so the second one would land where the host belongs; the build
+  # has to refuse it rather than produce that argv silently.
+  def test_a_program_with_a_space_is_refused
+    assert_raises(ArgumentError) do
+      build(ssh: SshOptions.new(program: "/opt/my tools/ssh"), sink: "/d")
+    end
+  end
+
   def test_an_unknown_mode_is_refused
     assert_raises(ArgumentError) { build(:sideways, sink: "/d") }
   end
