@@ -1,0 +1,24 @@
+openrsync-crystal-ssh
+
+The ssh transport for the openrsync Crystal port. It is part of the
+openrsync-crystal family and is not affiliated with, or endorsed by, the
+openrsync authors.
+
+This shard contains no code translated from a C file. It builds on
+openrsync-crystal-core, itself an independent Crystal port of
+kristapsdz/openrsync (ISC), and the shape of the remote command line it asks
+the core to build comes from openrsync's `fargs.c`, whose copyright holders
+are:
+
+  Copyright (c) 2019, Kristaps Dzonsons <kristaps@bsd.lv>
+  Copyright (c) 2024, Klara, Inc.
+
+The core's NOTICE reproduces every upstream notice the ported files carry. The
+ssh invocation this shard puts in front of that command line follows
+`fargs_cmdline()`: the `-e` words split into one argv element each, the
+`-4`/`-6` family flag and the `--` guard for ssh only, then the host and the
+remote words.
+
+No copyright is claimed on upstream material. This shard itself is
+Copyright (c) 2026 the openrsync-crystal-ssh contributors and is released under
+the ISC license; see LICENSE.

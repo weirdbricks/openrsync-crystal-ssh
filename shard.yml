@@ -1,0 +1,27 @@
+name: openrsync-crystal-ssh
+version: 0.1.0
+
+description: |
+  The ssh transport for openrsync-crystal-core: builds the remote rsync
+  command line, starts ssh, and exposes its stdin, stdout, stderr and exit
+  status as the stream the rsync protocol runs on.
+
+authors:
+  - Weirdbricks Contributors
+
+crystal: ">= 1.20.0"
+
+license: ISC
+
+dependencies:
+  openrsync-crystal-core:
+    github: weirdbricks/openrsync-crystal-core
+    branch: main
+
+development_dependencies:
+  ameba:
+    github: crystal-ameba/ameba
+    version: "1.7.0"
+  minitest:
+    github: weirdbricks/minitest.cr
+    tag: v1.8.2-weirdbricks.1

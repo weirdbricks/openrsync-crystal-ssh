@@ -1,0 +1,14 @@
+version: 2.0
+shards:
+  ameba:
+    git: https://github.com/crystal-ameba/ameba.git
+    version: 1.7.0
+
+  minitest:
+    git: https://github.com/weirdbricks/minitest.cr.git
+    version: 1.8.2+git.commit.07ca8dab675476c7ee5a274d684faa8e7954f434
+
+  openrsync-crystal-core:
+    git: https://github.com/weirdbricks/openrsync-crystal-core.git
+    version: 0.1.0+git.commit.28604e49d904a8d9f518db2c0e6e418ab46abcb4
+
