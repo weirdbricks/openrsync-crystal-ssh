@@ -158,7 +158,8 @@ module OpenRsyncCrystalSsh
         session = OpenRsyncCrystalCore::Session.new(
           OpenRsyncCrystalCore::Wire.new(transport), local_version: protocol,
           wants_compression: rsync.compress,
-          compression_choice: rsync.compress_choice)
+          compression_choice: rsync.compress_choice,
+          compression_level_request: rsync.compress_level)
         begin
           negotiate(transport, session, timeout)
           # Only a stream failure is the transport's to explain, so only that is
