@@ -1,5 +1,6 @@
 require "./spec_helper"
 require "file_utils"
+require "socket"
 
 class InteropTest < Minitest::Test
   include TreeAssertions
@@ -203,37 +204,12 @@ class InteropTest < Minitest::Test
     end
   end
 
-  # A real host is not available to CI, so this runs only when the operator
-  # names one. It covers exactly the Phase 1b check: push and pull against
-  # stock rsync on a remote machine over ssh.
+  # A real host is not available to CI, so these run only when the operator
+  # names one. They cover the Phase 1b check: push and pull against stock rsync
+  # on a remote machine over ssh.
   def test_push_and_pull_over_a_real_ssh
-    host = ENV["OPENRSYNC_SSH_HOST"]?
-    skip "set OPENRSYNC_SSH_HOST (and optionally OPENRSYNC_SSH_PATH) to run" unless host
-
-    # The host is one an operator named, so ssh must not stop to ask about its
-    # key: accept it the first time and fail if it changes later. An identity
-    # file can be named for a host that does not fall back to the usual ones,
-    # and naming one also turns off the agent's keys: a server with a low
-    # MaxAuthTries counts every wrong offer and a working key can arrive too
-    # late.
-    identity = ENV["OPENRSYNC_SSH_IDENTITY"]?
-    config = ["StrictHostKeyChecking=accept-new"]
-    config << "IdentitiesOnly=yes" if identity
-    ssh = SshOptions.new(
-      port: ENV["OPENRSYNC_SSH_PORT"]?.try(&.to_i),
-      identity_files: identity ? [identity] : [] of String,
-      batch_mode: true,
-      config: config)
-    base = ENV["OPENRSYNC_SSH_PATH"]? || "/tmp"
-    remote = File.join(base, "openrsync-ssh-#{Random::Secure.hex(4)}")
-    root = File.join(Dir.tempdir, "openrsync-ssh-#{Random::Secure.hex(4)}")
-    source = File.join(root, "source")
-    pulled = File.join(root, "pulled")
-    options = transfer_options
-
-    begin
-      build_fixture(source)
-      Dir.mkdir_p(pulled)
+    with_real_host("openrsync-ssh") do |host, ssh, remote, source, pulled|
+      options = transfer_options
 
       push = OpenRsyncCrystalSsh::Transport.connect(options, :sender,
         host: host, ssh: ssh, sink: remote) do |session|
@@ -248,10 +224,101 @@ class InteropTest < Minitest::Test
       assert_equal 0, pull.status, pull.stderr
 
       assert_equal contents(source), contents(pulled)
+    end
+  end
+
+  # The stand-in specs check that the core quotes a remote path holding a
+  # space; here a real login shell does the splitting, so the same path is a
+  # real one: the remote tree has to be created under the name with the space
+  # in it and read back through the same quoting.
+  def test_remote_paths_with_a_space_over_a_real_ssh
+    with_real_host("openrsync ssh") do |host, ssh, remote, source, pulled|
+      options = transfer_options
+
+      push = OpenRsyncCrystalSsh::Transport.connect(options, :sender,
+        host: host, ssh: ssh, sink: remote) do |session|
+        Core::Sender.new(session, options, ["#{source}/"]).run
+      end
+      assert_equal 0, push.status, push.stderr
+
+      pull = OpenRsyncCrystalSsh::Transport.connect(options, :receiver,
+        host: host, ssh: ssh, sources: ["#{remote}/"]) do |session|
+        Core::Receiver.new(session, options, pulled).run
+      end
+      assert_equal 0, pull.status, pull.stderr
+
+      assert_equal contents(source), contents(pulled)
+    end
+  end
+
+  # ssh's own failure over a real ssh rather than a stand-in: a port that
+  # nothing listens on, so ssh exits 255 and its reason is on stderr. No host
+  # is involved, so this runs wherever ssh is installed.
+  def test_a_refused_real_ssh_is_a_connection_failure
+    ssh = SshOptions.new(port: closed_port, batch_mode: true,
+      config: ["StrictHostKeyChecking=accept-new"])
+    skip "the ssh program is not installed" unless Process.find_executable(ssh.program)
+
+    options = transfer_options
+    error = assert_raises(OpenRsyncCrystalSsh::ConnectionFailure) do
+      OpenRsyncCrystalSsh::Transport.connect(options, :sender,
+        host: "127.0.0.1", ssh: ssh, sink: "/tmp/openrsync-ssh-nothing") do |session|
+        session.wire.read_int
+      end
+    end
+
+    assert_equal 255, error.status
+    refute_empty error.stderr
+  end
+
+  # Sets up one run against the host the operator named: the ssh record built
+  # from their environment, a remote scratch path named after *label*, and a
+  # local source and sink. Both scratch sides are removed afterwards; the
+  # remote cleanup is best effort, because a host cannot be made to fail the
+  # spec by refusing it.
+  #
+  # The host is one an operator named, so ssh must not stop to ask about its
+  # key: accept it the first time and fail if it changes later. An identity
+  # file can be named for a host that does not fall back to the usual ones,
+  # and naming one also turns off the agent's keys: a server with a low
+  # MaxAuthTries counts every wrong offer and a working key can arrive too
+  # late.
+  private def with_real_host(label : String, &)
+    host = ENV["OPENRSYNC_SSH_HOST"]?
+    skip "set OPENRSYNC_SSH_HOST (and optionally OPENRSYNC_SSH_PATH) to run" unless host
+
+    identity = ENV["OPENRSYNC_SSH_IDENTITY"]?
+    config = ["StrictHostKeyChecking=accept-new"]
+    config << "IdentitiesOnly=yes" if identity
+    ssh = SshOptions.new(
+      port: ENV["OPENRSYNC_SSH_PORT"]?.try(&.to_i),
+      identity_files: identity ? [identity] : [] of String,
+      batch_mode: true,
+      config: config)
+    base = ENV["OPENRSYNC_SSH_PATH"]? || "/tmp"
+    remote = File.join(base, "#{label}-#{Random::Secure.hex(4)}")
+    root = File.join(Dir.tempdir, "openrsync-ssh-#{Random::Secure.hex(4)}")
+    source = File.join(root, "source")
+    pulled = File.join(root, "pulled")
+
+    begin
+      build_fixture(source)
+      Dir.mkdir_p(pulled)
+      yield host, ssh, remote, source, pulled
     ensure
       FileUtils.rm_rf(root)
       cleanup_remote(ssh, host, remote)
     end
+  end
+
+  # A port that was just free and is now closed: binding port 0 and closing it
+  # again leaves a port nothing listens on, so ssh is refused at once instead
+  # of waiting on a handshake that never comes.
+  private def closed_port : Int32
+    server = TCPServer.new("127.0.0.1", 0)
+    port = server.local_address.port
+    server.close
+    port
   end
 
   # The stand-in runs as `/bin/sh -c '<body>' stand-in`, so `$0` is the

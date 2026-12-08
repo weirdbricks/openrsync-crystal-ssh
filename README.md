@@ -128,6 +128,11 @@ OPENRSYNC_SSH_HOST=root@example.org OPENRSYNC_SSH_PORT=2222 \
   crystal run spec/all_spec.cr
 ```
 
+Without a remote machine, `sh spec/support/local_sshd.sh` starts stock `rsync`
+and an sshd in a Docker container on `127.0.0.1` and prints the exports above;
+`sh spec/support/local_sshd.sh stop` removes it. That is a real ssh session, so
+a real login shell does the word splitting the in-suite stand-in imitates.
+
 ## Quality gates
 
 Every commit must have ameba fully clean (no exclusions, no inline
