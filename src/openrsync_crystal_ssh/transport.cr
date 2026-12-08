@@ -157,38 +157,45 @@ module OpenRsyncCrystalSsh
       begin
         session = OpenRsyncCrystalCore::Session.new(
           OpenRsyncCrystalCore::Wire.new(transport), local_version: protocol,
-          wants_compression: rsync.compress)
-        negotiate(transport, session, timeout)
-        # Only a stream failure is the transport's to explain, so only that is
-        # classified against ssh's death; anything else the block raises is the
-        # caller's own failure and must reach them untouched. The core's
-        # `StreamError` is the wire's name for a stream failure -- a read
-        # deadline the caller set or a stream that broke under the reader -- so
-        # it is classified here too, while the protocol, filter and file errors
-        # the block's own work raises are not. The `ensure` below still closes
-        # the child on that path.
+          wants_compression: rsync.compress,
+          compression_choice: rsync.compress_choice)
         begin
-          yield session
-        rescue ex : IO::Error | OpenRsyncCrystalCore::StreamError
-          raise died(transport, timeout, ex)
+          negotiate(transport, session, timeout)
+          # Only a stream failure is the transport's to explain, so only that is
+          # classified against ssh's death; anything else the block raises is
+          # the caller's own failure and must reach them untouched. The core's
+          # `StreamError` is the wire's name for a stream failure -- a read
+          # deadline the caller set or a stream that broke under the reader --
+          # so it is classified here too, while the protocol, filter and file
+          # errors the block's own work raises are not. The `ensure` below still
+          # closes the child on that path.
+          begin
+            yield session
+          rescue ex : IO::Error | OpenRsyncCrystalCore::StreamError
+            raise died(transport, timeout, ex)
+          end
+          # Closing the writing side flushes any buffered request bytes into
+          # ssh's stdin, and that flush fails when the peer is already gone. A
+          # clean exit means the bytes it needed were already read, so a broken
+          # flush is dropped and the Outcome stands; otherwise the failure is
+          # classified against ssh's death like any other stream failure
+          # instead of escaping as a raw IO::Error with no Outcome.
+          close_error : IO::Error? = nil
+          begin
+            transport.close_write
+          rescue ex : IO::Error
+            close_error = ex
+          end
+          code = transport.finish(timeout)
+          if failure = close_error
+            raise died(transport, timeout, failure) unless code == 0
+          end
+          Outcome.new(code, transport.stderr_text, transport.stderr_dropped)
+        ensure
+          # The zstd codec spans the whole transfer, so the session is what
+          # releases it.
+          session.close
         end
-        # Closing the writing side flushes any buffered request bytes into
-        # ssh's stdin, and that flush fails when the peer is already gone. A
-        # clean exit means the bytes it needed were already read, so a broken
-        # flush is dropped and the Outcome stands; otherwise the failure is
-        # classified against ssh's death like any other stream failure instead
-        # of escaping as a raw IO::Error with no Outcome.
-        close_error : IO::Error? = nil
-        begin
-          transport.close_write
-        rescue ex : IO::Error
-          close_error = ex
-        end
-        code = transport.finish(timeout)
-        if failure = close_error
-          raise died(transport, timeout, failure) unless code == 0
-        end
-        Outcome.new(code, transport.stderr_text, transport.stderr_dropped)
       ensure
         transport.close
       end
