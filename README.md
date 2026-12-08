@@ -86,6 +86,13 @@ block raises. A caller that wants to drive the session itself can use
 the caller runs `Handshake.client` before its first write. The caller then owns
 that child and must call `close` on every path: there is no finalizer.
 
+Both take `protocol:` to choose the version this side announces; the default is
+the core's oldest, 27, and the handshake settles on the lower of the two
+announcements. It reaches the remote command line only as the `-e` capability
+string from protocol 30 on. Compression is not a switch here either: the
+`compress` flag on the core `Options` is what asks for the negotiated method,
+which is why the session is built from those options.
+
 How ssh is invoked is a separate record, so the remote command line is never
 confused with the way it is carried:
 

@@ -51,6 +51,44 @@ class InteropTest < Minitest::Test
     end
   end
 
+  # A caller that asks for a newer protocol has to reach it through the
+  # handshake, which is what makes the capability string and every gate above
+  # 27 matter. The suite's stock rsync announces 32, so 31 is the lower of the
+  # two and the version both ends settle on.
+  def test_push_at_a_newer_protocol_negotiates_it
+    with_trees do |source, dest|
+      options = transfer_options
+      settled = 0
+      outcome = OpenRsyncCrystalSsh::Transport.connect(options, :sender,
+        host: "example.org", ssh: stand_in(STAND_IN), sink: dest,
+        protocol: 31) do |session|
+        Core::Sender.new(session, options, ["#{source}/"]).run
+        settled = session.protocol
+      end
+
+      assert_equal 0, outcome.status, outcome.stderr
+      assert_equal 31, settled
+      assert_same_tree source, dest
+    end
+  end
+
+  def test_pull_at_a_newer_protocol_negotiates_it
+    with_trees do |source, dest|
+      options = transfer_options
+      settled = 0
+      outcome = OpenRsyncCrystalSsh::Transport.connect(options, :receiver,
+        host: "example.org", ssh: stand_in(STAND_IN), sources: ["#{source}/"],
+        protocol: 31) do |session|
+        Core::Receiver.new(session, options, dest).run
+        settled = session.protocol
+      end
+
+      assert_equal 0, outcome.status, outcome.stderr
+      assert_equal 31, settled
+      assert_same_tree source, dest
+    end
+  end
+
   # The sink is a remote word, so a space in it only survives if the core
   # quoted it before ssh joined the words for the remote login shell.
   def test_push_into_a_sink_whose_path_holds_a_space

@@ -116,9 +116,10 @@ module OpenRsyncCrystalSsh
                   sources : Array(String) = [] of String,
                   sink : String? = nil,
                   verbose : Int32 = 0,
-                  stderr_sink : IO? = nil) : Transport
+                  stderr_sink : IO? = nil,
+                  protocol : Int32 = OpenRsyncCrystalCore::Session::DEFAULT_PROTOCOL) : Transport
       new(Command.build(rsync, mode, host: host, ssh: ssh,
-        sources: sources, sink: sink, verbose: verbose),
+        sources: sources, sink: sink, verbose: verbose, protocol: protocol),
         stderr_sink: stderr_sink)
     end
 
@@ -136,6 +137,8 @@ module OpenRsyncCrystalSsh
     # anywhere, during the handshake or in the block, is turned into the
     # library's own error for a dead ssh (`ConnectionFailure` or
     # `RemoteFailure`) rather than surfacing as a bare end of stream.
+    # `protocol` is the version this side announces and therefore the ceiling
+    # the handshake negotiates under; the default is the core's own.
     def self.connect(rsync : OpenRsyncCrystalCore::Options,
                      mode : Symbol,
                      *,
@@ -146,11 +149,15 @@ module OpenRsyncCrystalSsh
                      verbose : Int32 = 0,
                      timeout : Time::Span = DEFAULT_TIMEOUT,
                      stderr_sink : IO? = nil,
+                     protocol : Int32 = OpenRsyncCrystalCore::Session::DEFAULT_PROTOCOL,
                      &) : Outcome
       transport = open(rsync, mode, host: host, ssh: ssh, sources: sources,
-        sink: sink, verbose: verbose, stderr_sink: stderr_sink)
+        sink: sink, verbose: verbose, stderr_sink: stderr_sink,
+        protocol: protocol)
       begin
-        session = OpenRsyncCrystalCore::Session.new(OpenRsyncCrystalCore::Wire.new(transport))
+        session = OpenRsyncCrystalCore::Session.new(
+          OpenRsyncCrystalCore::Wire.new(transport), local_version: protocol,
+          wants_compression: rsync.compress)
         negotiate(transport, session, timeout)
         # Only a stream failure is the transport's to explain, so only that is
         # classified against ssh's death; anything else the block raises is the

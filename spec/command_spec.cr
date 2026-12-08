@@ -8,9 +8,10 @@ class CommandTest < Minitest::Test
                     ssh : SshOptions = SshOptions.new,
                     sources : Array(String) = [] of String,
                     sink : String? = nil,
-                    verbose : Int32 = 0) : Array(String)
+                    verbose : Int32 = 0,
+                    protocol : Int32 = Core::Session::DEFAULT_PROTOCOL) : Array(String)
     OpenRsyncCrystalSsh::Command.build(rsync, mode, host: host, ssh: ssh,
-      sources: sources, sink: sink, verbose: verbose)
+      sources: sources, sink: sink, verbose: verbose, protocol: protocol)
   end
 
   def test_a_push_builds_the_remote_receiver_command
@@ -83,5 +84,18 @@ class CommandTest < Minitest::Test
 
   def test_an_unknown_mode_is_refused
     assert_raises(ArgumentError) { build(:sideways, sink: "/d") }
+  end
+
+  # From protocol 30 the server derives what it may announce from the letters
+  # in `-e`, so a caller that chose a newer protocol has to see them travel.
+  # At 27 rsync sends no such word at all.
+  def test_a_protocol_30_transfer_carries_the_capability_string
+    assert_includes build(protocol: 30, sink: "/d"),
+      "-e.#{Core::CompatFlags::CAPABILITIES}"
+  end
+
+  def test_a_protocol_27_transfer_carries_no_capability_string
+    assert_equal ["ssh", "--", "example.org", "rsync", "--server", ".", "/d"],
+      build(protocol: 27, sink: "/d")
   end
 end

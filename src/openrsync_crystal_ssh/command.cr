@@ -22,6 +22,12 @@ module OpenRsyncCrystalSsh
 
     # The argv for the remote server. *host* is required: this shard carries a
     # remote-shell connection, and the local (forked) form is the core's.
+    #
+    # *protocol* is the version this side will announce on the handshake. It is
+    # not a word on the remote command line: the server announces its own and
+    # the transfer settles on the lower of the two. From protocol 30 it does
+    # change the argv, because the `-e` capability string the core appends is
+    # derived from it.
     def build(rsync : OpenRsyncCrystalCore::Options,
               mode : Symbol,
               *,
@@ -29,7 +35,8 @@ module OpenRsyncCrystalSsh
               ssh : Options = Options.new,
               sources : Array(String) = [] of String,
               sink : String? = nil,
-              verbose : Int32 = 0) : Array(String)
+              verbose : Int32 = 0,
+              protocol : Int32 = OpenRsyncCrystalCore::Session::DEFAULT_PROTOCOL) : Array(String)
       # The core decides the order of the ssh words, the host and the remote
       # words (and whether it is safe to add `--` before the host), so it is
       # given the program name and the replacement happens afterwards. That
@@ -41,7 +48,8 @@ module OpenRsyncCrystalSsh
       # and it is called below before the result can escape.
       core = rsync.copy_with(ssh_prog: ssh.program)
       argv = OpenRsyncCrystalCore::ServerArgs.build(core, mode,
-        sources: sources, sink: sink, host: host, verbose: verbose)
+        sources: sources, sink: sink, host: host, verbose: verbose,
+        protocol: protocol)
       argv[0, 1] = ssh.argv
       argv
     end
