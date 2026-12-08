@@ -223,7 +223,7 @@ class TransportTest < Minitest::Test
     # Answer the handshake (server version 31, seed 0) and then exit 255, so
     # the failure lands after a live session, the case the status cannot name.
     script = "dd bs=4 count=1 of=/dev/null 2>/dev/null; " \
-             "printf '\\000\\000\\000\\037\\000\\000\\000\\000'; exit 255"
+             "printf '\\037\\000\\000\\000\\000\\000\\000\\000'; exit 255"
     error = assert_raises(OpenRsyncCrystalSsh::ConnectionFailure) do
       OpenRsyncCrystalSsh::Transport.connect(Core::Options.new, :sender,
         host: "example.org", ssh: stand_in(script),

@@ -204,6 +204,29 @@ class InteropTest < Minitest::Test
     end
   end
 
+  # A peer that answers the exchange, stalls, and then exits nonzero is the
+  # usual rsync failure shape when the caller's own stream deadline fires
+  # first. The deadline is the caller's policy and the real cause, so it wins
+  # over the peer's exit status: the timeout reaches the caller even though
+  # the peer's death would classify as a `RemoteFailure`.
+  STALLED_DEATH = %q(head -c 4; printf '\000\000\000\000'; sleep 1; echo "gone" >&2; exit 7)
+
+  def test_a_stalled_peer_that_exits_nonzero_leaves_the_deadline_in_charge
+    with_trees do |_, dest|
+      options = transfer_options
+      error = assert_raises(OpenRsyncCrystalCore::StreamError) do
+        OpenRsyncCrystalSsh::Transport.connect(options, :sender,
+          host: "example.org", ssh: stand_in(STALLED_DEATH), sink: dest) do |session|
+          session.wire.timeout = 200.milliseconds
+          session.wire.read_int
+        end
+      end
+
+      assert_includes error.message.to_s, "timed out"
+      assert error.cause.is_a?(IO::TimeoutError), "the caller's deadline is the cause"
+    end
+  end
+
   # A real host is not available to CI, so these run only when the operator
   # names one. They cover the Phase 1b check: push and pull against stock rsync
   # on a remote machine over ssh.

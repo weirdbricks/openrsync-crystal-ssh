@@ -154,11 +154,15 @@ module OpenRsyncCrystalSsh
         negotiate(transport, session, timeout)
         # Only a stream failure is the transport's to explain, so only that is
         # classified against ssh's death; anything else the block raises is the
-        # caller's own failure and must reach them untouched. The `ensure`
-        # below still closes the child on that path.
+        # caller's own failure and must reach them untouched. The core's
+        # `StreamError` is the wire's name for a stream failure -- a read
+        # deadline the caller set or a stream that broke under the reader -- so
+        # it is classified here too, while the protocol, filter and file errors
+        # the block's own work raises are not. The `ensure` below still closes
+        # the child on that path.
         begin
           yield session
-        rescue ex : IO::Error
+        rescue ex : IO::Error | OpenRsyncCrystalCore::StreamError
           raise died(transport, timeout, ex)
         end
         # Closing the writing side flushes any buffered request bytes into
@@ -241,8 +245,12 @@ module OpenRsyncCrystalSsh
       # A stream deadline the caller set is the real cause whenever it fired,
       # including when the peer then exits nonzero (the usual rsync failure
       # shape) or dies on a signal during teardown; naming the peer's status or
-      # signal would bury the timeout, so the timeout wins.
+      # signal would bury the timeout, so the timeout wins. The deadline can
+      # arrive bare, from a raw read or a flush, or wrapped in the core's
+      # `StreamError` by the wire's reader, which keeps it as the cause.
       return failure if failure.is_a?(IO::TimeoutError)
+      return failure if failure.is_a?(OpenRsyncCrystalCore::StreamError) &&
+                        failure.cause.is_a?(IO::TimeoutError)
 
       reason = stderr.strip
       suffix = reason.empty? ? "" : ": #{reason}"
