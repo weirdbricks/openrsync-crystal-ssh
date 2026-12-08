@@ -191,4 +191,77 @@ class TransportTest < Minitest::Test
     refute OpenRsyncCrystalSsh::Outcome.new(3, "").ssh_failed?
     assert OpenRsyncCrystalSsh::Outcome.new(255, "").ssh_failed?
   end
+
+  # The stand-in program: `/bin/sh -c <body> stand-in`, followed by the argv the
+  # core built for it. That is what ssh does with a remote command, so the body
+  # sees the host in $1 and can act on it.
+  private def stand_in(script : String) : SshOptions
+    SshOptions.new(program: "/bin/sh", extra_args: ["-c", script, "stand-in"])
+  end
+
+  # A peer killed by a signal mid-session is a dead ssh, so the caller sees a
+  # named failure with ssh's reason, not the bare end of stream the library
+  # exists to avoid. -1 alone cannot say this: a wait our own deadline killed
+  # also reads as -1, and that case keeps the original failure instead.
+  def test_a_signal_killed_ssh_is_a_connection_failure
+    error = assert_raises(OpenRsyncCrystalSsh::ConnectionFailure) do
+      OpenRsyncCrystalSsh::Transport.connect(Core::Options.new, :sender,
+        host: "example.org", ssh: stand_in("kill -9 $$"),
+        sink: "/tmp/openrsync-ssh-signal") do |session|
+        session.wire.read_int
+      end
+    end
+
+    assert_includes error.message.to_s, "signal"
+    assert_equal(-1, error.status)
+  end
+
+  # ssh passes a remote command's exit code through verbatim, so a remote that
+  # exits 255 cannot be told apart from ssh's own failure. It is reported as
+  # `ConnectionFailure` (best-effort, by status), not silently as success.
+  def test_a_remote_that_exits_255_is_reported_as_ssh_failure
+    # Answer the handshake (server version 31, seed 0) and then exit 255, so
+    # the failure lands after a live session, the case the status cannot name.
+    script = "dd bs=4 count=1 of=/dev/null 2>/dev/null; " \
+             "printf '\\000\\000\\000\\037\\000\\000\\000\\000'; exit 255"
+    error = assert_raises(OpenRsyncCrystalSsh::ConnectionFailure) do
+      OpenRsyncCrystalSsh::Transport.connect(Core::Options.new, :sender,
+        host: "example.org", ssh: stand_in(script),
+        sink: "/tmp/openrsync-ssh-remote-255") do |session|
+        session.wire.read_int
+      end
+    end
+
+    assert_equal 255, error.status
+  end
+
+  # ssh's stderr is untrusted bytes. A non-rsync peer can write invalid UTF-8
+  # anywhere, and the capture must hand a caller a String a strict consumer
+  # (a JSON log) can accept, so stray bytes are dropped rather than passed on.
+  # The bytes include a lone continuation, an out-of-range byte, an overlong
+  # NUL (C0 80) and a surrogate (ED A0 80), which a structural check would miss.
+  def test_stderr_text_is_valid_utf8_even_for_invalid_bytes
+    transport = OpenRsyncCrystalSsh::Transport.new(
+      ["sh", "-c", "printf 'a\\200b\\377c\\300\\200d\\355\\240\\200e' >&2"])
+    transport.close_write
+    transport.finish(5.seconds)
+
+    text = transport.stderr_text
+    assert text.valid_encoding?
+    assert_equal "abcde", text
+    transport.close
+  end
+
+  # A limit that lands inside a multi-byte character must not leave half of it.
+  def test_a_limit_inside_a_multibyte_character_drops_the_partial
+    transport = OpenRsyncCrystalSsh::Transport.new(
+      ["sh", "-c", "printf '\\303\\251' >&2"], stderr_limit: 1)
+    transport.close_write
+    transport.finish(5.seconds)
+
+    text = transport.stderr_text
+    assert text.valid_encoding?
+    assert_equal "", text
+    transport.close
+  end
 end

@@ -48,7 +48,10 @@ a peer that will not go):
   session, and `Transport.connect` turns that into `ConnectionFailure` with
   ssh's stderr inside it, instead of a bare end of stream. A peer that ran the
   remote command and then died with any other status is `RemoteFailure`, again
-  with ssh's stderr, so a dead peer is never just an end of stream.
+  with ssh's stderr, and an ssh killed by a signal is a `ConnectionFailure` too,
+  so a dead peer is never just an end of stream. Because ssh passes a remote
+  exit code through verbatim, a remote that exits 255 lands in
+  `ConnectionFailure` as well: the split is best-effort.
 
 ## Usage
 

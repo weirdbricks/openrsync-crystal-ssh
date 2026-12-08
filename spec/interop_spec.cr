@@ -253,10 +253,12 @@ class InteropTest < Minitest::Test
 
   # ssh's own failure over a real ssh rather than a stand-in: a port that
   # nothing listens on, so ssh exits 255 and its reason is on stderr. No host
-  # is involved, so this runs wherever ssh is installed.
+  # is involved, so this runs wherever ssh is installed. The connect timeout
+  # keeps the port TOCTOU from hanging: if another process grabs the port and
+  # does not speak ssh, ssh gives up instead of waiting on the banner.
   def test_a_refused_real_ssh_is_a_connection_failure
     ssh = SshOptions.new(port: closed_port, batch_mode: true,
-      config: ["StrictHostKeyChecking=accept-new"])
+      connect_timeout: 5, config: ["StrictHostKeyChecking=accept-new"])
     skip "the ssh program is not installed" unless Process.find_executable(ssh.program)
 
     options = transfer_options

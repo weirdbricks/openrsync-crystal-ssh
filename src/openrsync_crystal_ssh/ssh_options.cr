@@ -55,6 +55,13 @@ module OpenRsyncCrystalSsh
     # `-C`, `-J` or `-v`. They must be ssh options: they are placed after the
     # fields above and before the host.
     #
+    # When the program is ssh itself, every word must be option-shaped or the
+    # argument of the option just before it. A stray non-option word would be
+    # taken by ssh as the destination host, with the real host sliding into the
+    # remote command, so `["bastion"]` or `["--"]` is refused rather than
+    # allowed to redirect the connection. A wrapper program is exempt: its
+    # option grammar is its own.
+    #
     # The same trust rule as `config` applies, and for the same reason: these
     # words reach ssh's own option parser, so an `-o ProxyCommand=...` here runs
     # a local program just as it would through `config`. They are the caller's
@@ -111,7 +118,7 @@ module OpenRsyncCrystalSsh
       end
       identity_files.each { |file| check_value!(file, "ssh identity file") }
       config.each { |value| check_value!(value, "ssh -o value") }
-      extra_args.each { |word| check_extra_arg!(word) }
+      check_extra_args!(extra_args)
 
       if number = port
         unless PORT_RANGE.includes?(number)
@@ -134,15 +141,20 @@ module OpenRsyncCrystalSsh
     # is no quoting that survives the split, so a spaced path is refused here
     # and the caller is pointed at the two shapes that do work.
     private def check_program!(value : String) : Nil
-      check_value!(value, "ssh program")
-      return unless value.includes?(' ')
+      # The core splits the program word on spaces and tabs. Both are refused
+      # here directly and before `check_value!`, so a tab is caught by this
+      # whitespace test rather than incidentally by the control-byte check and
+      # the one-word invariant holds on its own.
+      if value.each_char.any? { |char| char == ' ' || char == '\t' }
+        raise ArgumentError.new(
+          "ssh program holds whitespace, but it must be exactly one word: #{value.inspect}. " \
+          "The core splits the program word like an `-e` command, so the extra words " \
+          "would shift the host out of place. Point a symlink or a wrapper whose own " \
+          "path has no whitespace at the real program, or pass the words ssh needs " \
+          "through extra_args.")
+      end
 
-      raise ArgumentError.new(
-        "ssh program holds a space, but it must be exactly one word: #{value.inspect}. " \
-        "The core splits the program word like an `-e` command, so the extra words " \
-        "would shift the host out of place. Point a symlink or a wrapper whose own " \
-        "path has no space at the real program, or pass the words ssh needs through " \
-        "extra_args.")
+      check_value!(value, "ssh program")
     end
 
     # A value that follows one of our options. Every value is held to the same
@@ -166,13 +178,78 @@ module OpenRsyncCrystalSsh
     # option parsing at the first word that is not an option, so an empty word
     # would become the destination host and the real host would slide into the
     # remote command.
-    private def check_extra_arg!(value : String) : Nil
-      check_control!(value, "ssh argument")
-      return unless value.empty?
+    #
+    # The words are checked in sequence because a non-option word is only legal
+    # as the argument of the option right before it.
+    #
+    # When the program really is ssh, ssh stops its own option parsing at the
+    # first word that is not an option, so a stray word there becomes the
+    # destination host and the real host slides into the remote command: the
+    # connection would go somewhere the caller did not name. So for ssh every
+    # word must be option-shaped or the argument of the option just before it,
+    # and a `--` is refused outright, because the core already adds its own
+    # `--` guard after these words and a caller's `--` would push that guard
+    # into the host's place. A wrapper program is left alone: its option
+    # grammar is not ssh's, and only its author knows it.
+    private def check_extra_args!(words : Array(String)) : Nil
+      strict = ssh_program?
+      expecting_argument = false
+      words.each do |word|
+        check_control!(word, "ssh argument")
+        if word.empty?
+          raise ArgumentError.new(
+            "ssh argument is empty, and ssh would read an empty word as the " \
+            "destination host. Drop the empty element from extra_args.")
+        end
+        next unless strict
 
-      raise ArgumentError.new(
-        "ssh argument is empty, and ssh would read an empty word as the " \
-        "destination host. Drop the empty element from extra_args.")
+        if word.starts_with?("--")
+          raise ArgumentError.new(
+            "ssh argument #{word.inspect} starts with '--', but ssh has no long " \
+            "options and the core already adds the `--` guard that ends option " \
+            "parsing. A '--' here would move that guard into the host's place and " \
+            "ssh would take the real host as part of the remote command.")
+        end
+
+        if word.starts_with?('-') && word != "-"
+          expecting_argument = SSH_ARG_OPTIONS.includes?(word)
+        else
+          unless expecting_argument
+            raise ArgumentError.new(
+              "ssh argument #{word.inspect} is not an option, and ssh stops its " \
+              "option parsing at the first non-option word: it would become the " \
+              "destination host and the real host would slide into the remote " \
+              "command. Put the value right after the option that takes it, or use " \
+              "a wrapper program if these are not ssh's own words.")
+          end
+          expecting_argument = false
+        end
+      end
+
+      # An option that takes an argument and left it off would swallow the
+      # core's injected `-4`/`-6` or its `--` guard as its argument, corrupting
+      # the family flag or the guard instead of failing here.
+      if strict && expecting_argument
+        raise ArgumentError.new(
+          "the last ssh argument is an option that takes a value (#{words.last.inspect}), " \
+          "but no value follows it. Add the value right after it in extra_args.")
+      end
+    end
+
+    # ssh options that take their argument as the next, separate word. A word in
+    # `extra_args` that is not option-shaped is allowed only when the word just
+    # before it is one of these, which is how a caller passes an option's
+    # argument as its own element.
+    SSH_ARG_OPTIONS = {
+      "-B", "-b", "-c", "-D", "-E", "-e", "-F", "-I", "-i", "-J", "-L",
+      "-l", "-m", "-O", "-o", "-p", "-Q", "-R", "-S", "-W", "-w",
+    }
+
+    # Whether the program is ssh itself, the same last-path-component test the
+    # core's `fargs_is_ssh()` makes. Only then does ssh's own option grammar
+    # apply to `extra_args`; a wrapper's words are its own.
+    private def ssh_program? : Bool
+      File.basename(program) == "ssh"
     end
 
     # The one check every element gets: no NUL, no other control byte.

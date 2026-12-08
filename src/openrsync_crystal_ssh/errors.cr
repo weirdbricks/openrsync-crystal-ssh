@@ -19,8 +19,9 @@ module OpenRsyncCrystalSsh
     # entry.
     getter stderr : String
 
-    def initialize(message : String, @status : Int32, @stderr : String)
-      super(message)
+    def initialize(message : String, @status : Int32, @stderr : String,
+                   cause : Exception? = nil)
+      super(message, cause: cause)
     end
   end
 
@@ -33,8 +34,12 @@ module OpenRsyncCrystalSsh
   # found"), a remote rsync that rejected the request, or a remote that chose
   # to fail for its own reason. Unlike `ConnectionFailure` this is not always
   # ssh's fault, so it is a separate class the caller can tell apart; the base
-  # class is still the core's, so one rescue still catches the whole stack. The
-  # status is never 255, which `ConnectionFailure` keeps for itself.
+  # class is still the core's, so one rescue still catches the whole stack.
+  #
+  # ssh passes a remote command's exit code through verbatim, so a remote that
+  # exits 255 is indistinguishable from ssh's own failure at this boundary and
+  # is reported as `ConnectionFailure` instead. The split is best-effort: 255
+  # is assumed to be ssh's own failure, not proven to be.
   class RemoteFailure < OpenRsyncCrystalCore::Error
     # The status the peer exited with. Any nonzero code other than ssh's own
     # failure code of 255.
@@ -46,8 +51,9 @@ module OpenRsyncCrystalSsh
     # escape sequences or lines crafted to forge a log entry.
     getter stderr : String
 
-    def initialize(message : String, @status : Int32, @stderr : String)
-      super(message)
+    def initialize(message : String, @status : Int32, @stderr : String,
+                   cause : Exception? = nil)
+      super(message, cause: cause)
     end
   end
 end

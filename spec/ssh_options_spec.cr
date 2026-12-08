@@ -74,6 +74,37 @@ class SshOptionsTest < Minitest::Test
     assert_includes error.message.to_s, "extra_args"
   end
 
+  # The core splits the program word on spaces and tabs, so a tab shifts the
+  # host just as a space does and must be refused on its own, not only because
+  # the control-byte check happens to catch it.
+  def test_rejects_a_program_with_a_tab
+    assert_raises(ArgumentError) { SshOptions.new(program: "/opt/my\ttools/ssh").argv }
+  end
+
+  # When the program is ssh, a word that is not an option becomes the
+  # destination host and the real host slides into the remote command: the
+  # connection goes somewhere the caller did not name.
+  def test_rejects_a_non_option_extra_args_word_for_ssh
+    assert_raises(ArgumentError) { SshOptions.new(extra_args: ["bastion"]).argv }
+    assert_raises(ArgumentError) { SshOptions.new(extra_args: ["-C", "bastion"]).argv }
+    assert_raises(ArgumentError) { SshOptions.new(extra_args: ["--"]).argv }
+  end
+
+  # An option's argument is legal as the word right after that option, and a
+  # wrapper program's words are not ssh's to judge.
+  def test_allows_an_option_argument_and_a_wrapper_word
+    assert_equal ["ssh", "-J", "bastion"], SshOptions.new(extra_args: ["-J", "bastion"]).argv
+    assert_equal ["/opt/wrap/myssh", "subcommand"],
+      SshOptions.new(program: "/opt/wrap/myssh", extra_args: ["subcommand"]).argv
+  end
+
+  # A value-taking option at the end has no value, so it would swallow the
+  # core's injected `-4`/`-6` or `--` guard as its argument.
+  def test_rejects_a_dangling_value_option
+    assert_raises(ArgumentError) { SshOptions.new(extra_args: ["-J"]).argv }
+    assert_raises(ArgumentError) { SshOptions.new(extra_args: ["-C", "-o"]).argv }
+  end
+
   # An empty word is not an option, and ssh stops its own option parsing at the
   # first non-option word: it would become the destination host.
   def test_rejects_an_empty_extra_args_word

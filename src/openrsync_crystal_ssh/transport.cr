@@ -161,8 +161,22 @@ module OpenRsyncCrystalSsh
         rescue ex : IO::Error
           raise died(transport, timeout, ex)
         end
-        transport.close_write
+        # Closing the writing side flushes any buffered request bytes into
+        # ssh's stdin, and that flush fails when the peer is already gone. A
+        # clean exit means the bytes it needed were already read, so a broken
+        # flush is dropped and the Outcome stands; otherwise the failure is
+        # classified against ssh's death like any other stream failure instead
+        # of escaping as a raw IO::Error with no Outcome.
+        close_error : IO::Error? = nil
+        begin
+          transport.close_write
+        rescue ex : IO::Error
+          close_error = ex
+        end
         code = transport.finish(timeout)
+        if failure = close_error
+          raise died(transport, timeout, failure) unless code == 0
+        end
         Outcome.new(code, transport.stderr_text, transport.stderr_dropped)
       ensure
         transport.close
@@ -205,10 +219,10 @@ module OpenRsyncCrystalSsh
     end
 
     # Collects a dead ssh and decides what the caller sees: a
-    # `ConnectionFailure` naming ssh's reason when the status is ssh's own
-    # failure code, a `RemoteFailure` when ssh lived long enough to run the
-    # command but the peer exited with some other status, or the original
-    # failure when it is not ssh that died.
+    # `ConnectionFailure` naming ssh's reason when ssh itself died -- either
+    # with its own failure status or from a signal -- a `RemoteFailure` when
+    # ssh lived long enough to run the command but the peer exited with some
+    # other status, or the original failure when it is not ssh that died.
     #
     # Closing the writing side can itself raise when a buffered write reaches a
     # peer that is already gone; that failure is dropped rather than allowed to
@@ -224,14 +238,35 @@ module OpenRsyncCrystalSsh
       end
       status = transport.finish(timeout)
       stderr = transport.stderr_text
-      # A status of -1 is a wait that killed a still-live ssh after the
-      # deadline, or a death on a signal: not an answer the peer gave, so the
-      # original failure is the better description. Exit 0 with a stream
-      # failure is a protocol error, not the transport's to explain either.
-      return failure if status <= 0
-      return ConnectionFailure.new("ssh failed with status #{status}: #{stderr.strip}", status, stderr) if status == SSH_FAILURE
+      # A stream deadline the caller set is the real cause whenever it fired,
+      # including when the peer then exits nonzero (the usual rsync failure
+      # shape) or dies on a signal during teardown; naming the peer's status or
+      # signal would bury the timeout, so the timeout wins.
+      return failure if failure.is_a?(IO::TimeoutError)
 
-      RemoteFailure.new("remote command failed with status #{status}: #{stderr.strip}", status, stderr)
+      reason = stderr.strip
+      suffix = reason.empty? ? "" : ": #{reason}"
+      # A status of -1 is a wait that killed a still-live ssh after the
+      # deadline, or a death on a signal: not an answer the peer gave. A
+      # signal death is still a dead ssh, so it is named with its reason
+      # rather than surfacing as the bare end of stream the library exists to
+      # avoid; a peer we killed at our own deadline is best described by the
+      # failure that got us there. Exit 0 with a stream failure is a protocol
+      # error, not the transport's to explain either.
+      if status <= 0
+        if transport.signaled?
+          return ConnectionFailure.new("ssh was killed by a signal#{suffix}",
+            status, stderr, cause: failure)
+        end
+
+        return failure
+      end
+
+      return ConnectionFailure.new("ssh failed with status #{status}#{suffix}",
+        status, stderr, cause: failure) if status == SSH_FAILURE
+
+      RemoteFailure.new("remote command failed with status #{status}#{suffix}",
+        status, stderr, cause: failure)
     end
 
     def read(slice : Bytes) : Int32
@@ -288,18 +323,28 @@ module OpenRsyncCrystalSsh
       @capture.dropped
     end
 
-    # ssh's exit status, once a wait or a finish has seen it. A -1 is not a
-    # status ssh chose: it is what a wait reports when ssh was killed after the
-    # deadline ran out, and also what a death on a signal reads as, since
-    # neither is a normal exit.
+    # ssh's exit status, once a wait, a finish or a close has seen it. A -1 is
+    # not a status ssh chose: it is what a wait reports when ssh was killed
+    # after the deadline ran out, and also what a death on a signal reads as,
+    # since neither is a normal exit. #signaled? tells the two apart, and
+    # `Transport.connect` turns a signal death into a `ConnectionFailure`
+    # rather than reporting it as -1.
     def status : Int32?
       @status
     end
 
     # Whether ssh itself failed. False until the status is known, so a caller
-    # asks it after #finish.
+    # asks it after #finish or #close.
     def connection_failure? : Bool
       @status == SSH_FAILURE
+    end
+
+    # Whether ssh was killed by a signal rather than exiting on its own, as
+    # opposed to being killed by this transport after its own deadline. False
+    # until the child's death has been seen, so a caller asks it after #finish
+    # or #close.
+    def signaled? : Bool
+      @child.signaled?
     end
 
     # Waits for ssh to exit and returns its status. A peer an earlier wait or
@@ -329,12 +374,17 @@ module OpenRsyncCrystalSsh
       code
     end
 
-    # Closes the pipes, reaps ssh and stops the stderr drain. Idempotent.
+    # Closes the pipes, reaps ssh and stops the stderr drain. Idempotent. The
+    # reaped code is remembered, so #status and #connection_failure? still see
+    # a child this closed rather than returning nil and false.
     def close : Nil
       return if @closed
 
       @closed = true
       @child.close
+      # A wait before close may already have the code; close's own reap fills
+      # it in otherwise.
+      @status ||= @child.exit_code
       join_drain
     end
 
@@ -420,7 +470,13 @@ module OpenRsyncCrystalSsh
       end
 
       def to_s(io : IO) : Nil
-        @buffer.to_s(io)
+        # The peer's stderr is untrusted bytes: the limit can cut the last
+        # multi-byte character in half, and a non-rsync peer can write invalid
+        # UTF-8 anywhere (including overlong forms, surrogates and code points
+        # past U+10FFFF). Let the stdlib's UTF-8 tables scrub every invalid
+        # byte, so the String handed to a caller (a JSON log, say) is always
+        # valid UTF-8.
+        io << String.new(@buffer.to_slice, "UTF-8", invalid: :skip)
       end
     end
   end

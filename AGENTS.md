@@ -112,12 +112,17 @@ sshd is needed.
 - **A dead ssh is named.** openrsync takes `MAX()` of the transfer's status
   and the child's. This shard keeps both apart: `Outcome#status` is ssh's, and
   the error classes say who died: `ConnectionFailure` for a session that never
-  started (255), `RemoteFailure` for a command that ran and then failed with
-  another status.
+  started (255) or for an ssh killed by a signal, `RemoteFailure` for a command
+  that ran and then failed with another status. ssh passes a remote command's
+  exit code through verbatim, so a remote that exits 255 is reported as
+  `ConnectionFailure` too; the split is best-effort, 255 assumed to be ssh's.
 
 - **A wrapper is allowed.** openrsync only recognises the program named
   exactly `ssh` for the `-4`/`-6` family flag. That is kept, and a wrapper
   program simply gets neither those words nor the `--` guard; `extra_args`
-  asks for what the wrapper needs.
+  asks for what the wrapper needs. When the program is ssh itself, every
+  `extra_args` word must be option-shaped or an option's argument, so a stray
+  word cannot become the destination host; a wrapper is exempt because its
+  option grammar is its own.
 
 [core]: https://github.com/weirdbricks/openrsync-crystal-core
