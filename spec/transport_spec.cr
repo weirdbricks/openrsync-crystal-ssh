@@ -208,6 +208,37 @@ class TransportTest < Minitest::Test
     transport.close
   end
 
+  # The chunked-list answer is reported as well, because a caller that builds
+  # its own session after `open` has to pass it on: built from a different
+  # answer, the session would read chunks the peer never wrote.
+  def test_open_reports_whether_the_file_list_is_chunked
+    transport = OpenRsyncCrystalSsh::Transport.open(Core::Options.new(recursive: true),
+      :sender, host: "example.org", ssh: SshOptions.new(program: "/bin/true"),
+      sink: "/d", protocol: 31, inc_recurse: true)
+
+    assert transport.inc_recurse?
+    assert_includes transport.command, "-e.ifxCv"
+    transport.close
+  end
+
+  def test_open_narrows_a_chunked_list_the_options_cannot_carry
+    transport = OpenRsyncCrystalSsh::Transport.open(
+      Core::Options.new(recursive: true, del: Core::DeleteMode::Before),
+      :sender, host: "example.org", ssh: SshOptions.new(program: "/bin/true"),
+      sink: "/d", protocol: 31, inc_recurse: true)
+
+    refute transport.inc_recurse?
+    transport.close
+  end
+
+  def test_open_refuses_a_chunked_list_below_protocol_30
+    assert_raises(ArgumentError) do
+      OpenRsyncCrystalSsh::Transport.open(Core::Options.new(recursive: true),
+        :sender, host: "example.org", ssh: SshOptions.new(program: "/bin/true"),
+        sink: "/d", protocol: 27, inc_recurse: true)
+    end
+  end
+
   def test_outcome_reads_the_status
     assert OpenRsyncCrystalSsh::Outcome.new(0, "").ok?
     refute OpenRsyncCrystalSsh::Outcome.new(3, "").ok?

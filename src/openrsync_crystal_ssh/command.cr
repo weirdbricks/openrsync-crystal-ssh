@@ -118,8 +118,8 @@ module OpenRsyncCrystalSsh
     # The protocol is the one part that is refused instead of narrowed. Below
     # 30 there is no capability string for the letter to travel in, so a request
     # made there could only be honoured by quietly dropping it -- and the core
-    # refuses the matching session anyway. A named refusal tells the caller what
-    # they asked for was impossible, which a one-list transfer would not.
+    # refuses the matching session anyway. A named refusal tells the caller that
+    # what they asked for was impossible, which a one-list transfer would not.
     def asks_inc_recurse?(rsync : OpenRsyncCrystalCore::Options,
                           protocol : Int32,
                           requested : Bool = true) : Bool
