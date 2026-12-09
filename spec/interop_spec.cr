@@ -16,6 +16,17 @@ class InteropTest < Minitest::Test
   # phrase an argv.
   STAND_IN = %q(host="$1"; shift; exec /bin/sh -c "$*")
 
+  # The stand-in that also records the command line ssh would have run. Its
+  # positional parameters are the host and then the remote words, so writing
+  # them out is a direct measurement of what this shard asked the peer to
+  # execute -- the same line a logging `-e` script shows for stock rsync.
+  RECORDING = %q(printf '%s\n' "$@" > 'LOGFILE'; host="$1"; shift; exec /bin/sh -c "$*")
+
+  # The stand-in that records the first bytes the client writes and then dies:
+  # a `--secluded-args` run puts its word list there, before the version
+  # banner.
+  SNIFFING = %q(printf '%s\n' "$@" > 'LOGFILE.argv'; timeout 2 cat > 'LOGFILE.stream'; exit 255)
+
   # The same stand-in, but chatty on stderr, the way a real ssh is about keys
   # and known hosts while the transfer runs.
   BANNER = %q(echo "Warning: Permanently added 'example.org' to the known hosts." >&2; host="$1"; shift; exec /bin/sh -c "$*")
@@ -86,6 +97,103 @@ class InteropTest < Minitest::Test
       assert_equal 0, outcome.status, outcome.stderr
       assert_equal 31, settled
       assert_same_tree source, dest
+    end
+  end
+
+  # `--secluded-args` (`-s`) moves the tail of the remote command line onto the
+  # connection. The stock rsync 3.5.0 server the stand-in runs parses the words
+  # there, so a transfer that lands the whole tree is the proof that they
+  # arrived in the shape its parser wants.
+  def test_push_over_secluded_arguments
+    with_trees do |source, dest|
+      options = transfer_options
+      log = File.join(File.dirname(dest), "command.txt")
+      outcome = OpenRsyncCrystalSsh::Transport.connect(options, :sender,
+        host: "example.org", ssh: recording_stand_in(log), sink: dest,
+        protocol: 31, protect_args: true) do |session|
+        Core::Sender.new(session, options, ["#{source}/"]).run
+      end
+
+      assert_equal 0, outcome.status, outcome.stderr
+      assert_equal "", outcome.stderr
+      assert_same_tree source, dest
+      # Measured against stock rsync 3.5.0: `-a -s` asks its peer for
+      # `rsync --server -s...` and nothing follows the letter, so no path is on
+      # this line at all. The paths went over the connection instead.
+      assert_equal ["example.org", "rsync", "--server", "-l", "-p", "-r", "-t",
+                    "-e.fxCv", "-s"], File.read_lines(log)
+    end
+  end
+
+  def test_pull_over_secluded_arguments
+    with_trees do |source, dest|
+      options = transfer_options
+      log = File.join(File.dirname(dest), "command.txt")
+      outcome = OpenRsyncCrystalSsh::Transport.connect(options, :receiver,
+        host: "example.org", ssh: recording_stand_in(log), sources: ["#{source}/"],
+        protocol: 31, protect_args: true) do |session|
+        Core::Receiver.new(session, options, dest).run
+      end
+
+      assert_equal 0, outcome.status, outcome.stderr
+      assert_same_tree source, dest
+      assert_equal ["example.org", "rsync", "--server", "--sender", "-l", "-p",
+                    "-r", "-t", "-e.fxCv", "-s"], File.read_lines(log)
+    end
+  end
+
+  # The point of the option: a path never passes the remote login shell, so a
+  # space in it needs no quoting and cannot be split. The recorded command line
+  # has no path on it, and the tree lands under the spaced name.
+  def test_a_secluded_push_into_a_sink_whose_path_holds_a_space
+    with_trees do |source, dest|
+      spaced = File.join(File.dirname(dest), "a dest")
+      options = transfer_options
+      log = File.join(File.dirname(dest), "command.txt")
+      outcome = OpenRsyncCrystalSsh::Transport.connect(options, :sender,
+        host: "example.org", ssh: recording_stand_in(log), sink: spaced,
+        protocol: 31, protect_args: true) do |session|
+        Core::Sender.new(session, options, ["#{source}/"]).run
+      end
+
+      assert_equal 0, outcome.status, outcome.stderr
+      assert_same_tree source, spaced
+      assert_equal "-s", File.read_lines(log).last
+    end
+  end
+
+  # What actually goes on the wire first, measured off the connection rather
+  # than inferred: the word list one word per NUL, ended by an empty word, and
+  # only then the version banner. Stock rsync 3.5.0 opens with
+  # `rsync\0.\0<dest>\0\0` for the same run, and this side has to match it or
+  # a peer told `-s` reads the version as an argument.
+  def test_secluded_arguments_are_written_before_the_version_banner
+    with_trees do |_, dest|
+      options = transfer_options
+      log = File.join(File.dirname(dest), "capture")
+      assert_raises(OpenRsyncCrystalSsh::ConnectionFailure) do
+        OpenRsyncCrystalSsh::Transport.connect(options, :sender,
+          host: "example.org", ssh: sniffing_stand_in(log), sink: dest,
+          protocol: 31, protect_args: true) do |session|
+          session.wire.read_int
+        end
+      end
+
+      words = OpenRsyncCrystalSsh::Command.protected_arguments(options, :sender, sink: dest)
+      expected = String.build do |io|
+        words.each { |word| io << word << '\0' }
+        io << '\0'
+      end
+      stream = File.read("#{log}.stream")
+
+      assert stream.starts_with?(expected), "the word list did not open the stream"
+      # The version banner follows the empty word that ends the list.
+      version = IO::ByteFormat::LittleEndian.decode(Int32,
+        stream.to_slice[expected.bytesize, 4])
+      assert_equal 31, version
+      # The paths never reached the command line, which is why the list has to
+      # carry them.
+      refute_includes File.read_lines("#{log}.argv"), dest
     end
   end
 
@@ -417,6 +525,17 @@ class InteropTest < Minitest::Test
   # way a remote login shell would see it.
   private def stand_in(body : String) : SshOptions
     SshOptions.new(program: "/bin/sh", extra_args: ["-c", body, "stand-in"])
+  end
+
+  # The stand-in that leaves its argv in *log*.
+  private def recording_stand_in(log : String) : SshOptions
+    stand_in(RECORDING.gsub("LOGFILE", log))
+  end
+
+  # The stand-in that leaves its argv and the first bytes it was sent beside
+  # *log*: `<log>.argv` and `<log>.stream`.
+  private def sniffing_stand_in(log : String) : SshOptions
+    stand_in(SNIFFING.gsub("LOGFILE", log))
   end
 
   # The flags every interop check needs: recurse, and keep the attributes a

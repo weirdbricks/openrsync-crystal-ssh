@@ -185,6 +185,29 @@ class TransportTest < Minitest::Test
     transport.close
   end
 
+  # A `--secluded-args` run wedges the paths out of the command line, so the
+  # words they became have to travel on the stream instead. The transport
+  # builds them before ssh starts and reports them, because a caller that
+  # drives the handshake itself is the one that has to write them.
+  def test_open_reports_the_secluded_arguments_and_keeps_the_paths_off_the_line
+    transport = OpenRsyncCrystalSsh::Transport.open(Core::Options.new, :sender,
+      host: "example.org", ssh: SshOptions.new(program: "/bin/true"), sink: "/d",
+      protect_args: true)
+
+    assert_equal ["/bin/true", "example.org", "rsync", "--server", "-s"], transport.command
+    assert_equal ["rsync", ".", "/d"], transport.protected_arguments
+    transport.close
+  end
+
+  def test_open_without_secluded_arguments_has_no_words_to_send
+    transport = OpenRsyncCrystalSsh::Transport.open(Core::Options.new, :sender,
+      host: "example.org", ssh: SshOptions.new(program: "/bin/true"), sink: "/d")
+
+    assert_nil transport.protected_arguments
+    assert_equal "/d", transport.command.last
+    transport.close
+  end
+
   def test_outcome_reads_the_status
     assert OpenRsyncCrystalSsh::Outcome.new(0, "").ok?
     refute OpenRsyncCrystalSsh::Outcome.new(3, "").ok?

@@ -67,6 +67,15 @@ module OpenRsyncCrystalSsh
     # The argv ssh was started with.
     getter command : Array(String)
 
+    # The words a `--secluded-args` run has to write on the connection before
+    # anything else, or nil when this run did not ask for it. They are the
+    # command line's tail -- the value options, the full stop and the paths --
+    # as the core built it (`Command.protected_arguments`), and they travel to
+    # the peer raw, ended by an empty word. `Transport.connect` writes them
+    # itself; a caller that drives the handshake with `Transport.open` passes
+    # them to `Handshake.client(arguments:)` before its first write.
+    getter protected_arguments : Array(String)?
+
     @child : OpenRsyncCrystalCore::Transport::Child
     @capture : Capture
     @drained : Channel(Nil)
@@ -94,7 +103,8 @@ module OpenRsyncCrystalSsh
     # guarantees this for the callers that use it.
     def initialize(@command : Array(String), *,
                    stderr_limit : Int32 = STDERR_LIMIT,
-                   stderr_sink : IO? = nil)
+                   stderr_sink : IO? = nil,
+                   @protected_arguments : Array(String)? = nil)
       # Built, and so validated, before anything is spawned: a negative
       # `stderr_limit` has to raise ArgumentError with no child to clean up.
       @capture = Capture.new(stderr_limit, stderr_sink)
@@ -108,6 +118,12 @@ module OpenRsyncCrystalSsh
 
     # Builds the command line for this mode and host and starts ssh. Nothing is
     # sent yet: the caller drives the protocol over the returned stream.
+    #
+    # *protect_args* is the one half of a `--secluded-args` run that the argv
+    # cannot carry: the words it took off the command line have to be written
+    # on the stream before the version banner, so what they are is reported
+    # back on the transport (`#protected_arguments`) for a caller that drives
+    # the handshake itself.
     def self.open(rsync : OpenRsyncCrystalCore::Options,
                   mode : Symbol,
                   *,
@@ -117,10 +133,26 @@ module OpenRsyncCrystalSsh
                   sink : String? = nil,
                   verbose : Int32 = 0,
                   stderr_sink : IO? = nil,
-                  protocol : Int32 = OpenRsyncCrystalCore::Session::DEFAULT_PROTOCOL) : Transport
-      new(Command.build(rsync, mode, host: host, ssh: ssh,
-        sources: sources, sink: sink, verbose: verbose, protocol: protocol),
-        stderr_sink: stderr_sink)
+                  protocol : Int32 = OpenRsyncCrystalCore::Session::DEFAULT_PROTOCOL,
+                  protect_args : Bool = false) : Transport
+      command = Command.build(rsync, mode, host: host, ssh: ssh,
+        sources: sources, sink: sink, verbose: verbose, protocol: protocol,
+        protect_args: protect_args)
+      arguments = protected_args(rsync, mode, sources, sink, protect_args)
+      new(command, stderr_sink: stderr_sink, protected_arguments: arguments)
+    end
+
+    # The secluded-argument words this run owes its peer, or nil when the run
+    # did not ask for them. Built before ssh starts, so a `--secluded-args` run
+    # can never reach the spawn without the list it will have to write.
+    private def self.protected_args(rsync : OpenRsyncCrystalCore::Options,
+                                    mode : Symbol,
+                                    sources : Array(String),
+                                    sink : String?,
+                                    protect_args : Bool) : Array(String)?
+      return unless protect_args
+
+      Command.protected_arguments(rsync, mode, sources: sources, sink: sink)
     end
 
     # Builds the command line, starts ssh, runs the client half of the opening
@@ -150,10 +182,11 @@ module OpenRsyncCrystalSsh
                      timeout : Time::Span = DEFAULT_TIMEOUT,
                      stderr_sink : IO? = nil,
                      protocol : Int32 = OpenRsyncCrystalCore::Session::DEFAULT_PROTOCOL,
+                     protect_args : Bool = false,
                      &) : Outcome
       transport = open(rsync, mode, host: host, ssh: ssh, sources: sources,
         sink: sink, verbose: verbose, stderr_sink: stderr_sink,
-        protocol: protocol)
+        protocol: protocol, protect_args: protect_args)
       begin
         session = OpenRsyncCrystalCore::Session.new(
           OpenRsyncCrystalCore::Wire.new(transport), local_version: protocol,
@@ -220,7 +253,12 @@ module OpenRsyncCrystalSsh
                                timeout : Time::Span) : Nil
       session.wire.timeout = timeout
       begin
-        OpenRsyncCrystalCore::Handshake.client(session)
+        # A `--secluded-args` run writes its word list before the version
+        # banner, which is where a stock rsync 3.5.0 client puts it: a peer
+        # told `-s` reads its arguments first and its version second. Nil for a
+        # run that did not ask for it, and then nothing is written at all.
+        OpenRsyncCrystalCore::Handshake.client(session,
+          arguments: transport.protected_arguments)
       ensure
         session.wire.timeout = nil
       end

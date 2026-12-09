@@ -9,9 +9,18 @@ class CommandTest < Minitest::Test
                     sources : Array(String) = [] of String,
                     sink : String? = nil,
                     verbose : Int32 = 0,
-                    protocol : Int32 = Core::Session::DEFAULT_PROTOCOL) : Array(String)
+                    protocol : Int32 = Core::Session::DEFAULT_PROTOCOL,
+                    protect_args : Bool = false) : Array(String)
     OpenRsyncCrystalSsh::Command.build(rsync, mode, host: host, ssh: ssh,
-      sources: sources, sink: sink, verbose: verbose, protocol: protocol)
+      sources: sources, sink: sink, verbose: verbose, protocol: protocol,
+      protect_args: protect_args)
+  end
+
+  private def secluded(rsync : Core::Options, mode : Symbol,
+                       *, sources : Array(String) = [] of String,
+                       sink : String? = nil) : Array(String)
+    OpenRsyncCrystalSsh::Command.protected_arguments(rsync, mode,
+      sources: sources, sink: sink)
   end
 
   def test_a_push_builds_the_remote_receiver_command
@@ -97,5 +106,85 @@ class CommandTest < Minitest::Test
   def test_a_protocol_27_transfer_carries_no_capability_string
     assert_equal ["ssh", "--", "example.org", "rsync", "--server", ".", "/d"],
       build(protocol: 27, sink: "/d")
+  end
+
+  # `--secluded-args` (`-s`, `--protect-args`) stops the command line where
+  # rsync stops it. Measured against stock rsync 3.5.0: `-a -s` asks a peer for
+  # `rsync --server -slogDtpre.iLsfxCIvu` and writes nothing after it, while
+  # the same run without `-s` writes the full stop and the destination. The
+  # core keeps one element per option rather than rsync's single cluster, so
+  # `-s` is a word of its own here; the peer's parser reads either.
+  def test_a_secluded_args_push_stops_the_command_line_at_the_letter
+    assert_equal ["ssh", "--", "example.org", "rsync", "--server", "-r", "-s"],
+      build(rsync: Core::Options.new(recursive: true), sink: "/srv/dest",
+        protect_args: true)
+  end
+
+  def test_a_secluded_args_pull_stops_the_command_line_at_the_letter
+    assert_equal ["ssh", "--", "example.org", "rsync", "--server", "--sender", "-r", "-s"],
+      build(:receiver, rsync: Core::Options.new(recursive: true),
+        sources: ["/srv/src/"], protect_args: true)
+  end
+
+  # From protocol 30 the capability string is a word of the command line too,
+  # and the letter still ends it: the peer reads the letters, then its
+  # arguments off the connection.
+  def test_a_secluded_args_run_at_protocol_30_keeps_the_capability_string
+    argv = build(rsync: Core::Options.new(recursive: true), sink: "/d",
+      protocol: 31, protect_args: true)
+
+    assert_equal "-#{Core::Session.capability_string(31, negotiate: true)}", argv[-2]
+    assert_equal "-s", argv[-1]
+  end
+
+  # The words the peer reads off the connection instead, built by the core's
+  # own helper rather than re-derived here: rsync's name first (its own parser
+  # skips `argv[0]`), then the tail the command line lost. Measured: stock
+  # rsync 3.5.0 opens the connection with `rsync\0.\0<dest>\0\0` for this
+  # run, and the handshake adds the empty word that ends it.
+  def test_secluded_arguments_carry_the_tail_the_command_line_lost
+    assert_equal ["rsync", ".", "/srv/dest"],
+      secluded(Core::Options.new, :sender, sink: "/srv/dest")
+  end
+
+  def test_secluded_arguments_keep_the_receivers_direction_flags
+    assert_equal ["rsync", "-L", ".", "/srv/src/"],
+      secluded(Core::Options.new(copy_links: true), :receiver, sources: ["/srv/src/"])
+  end
+
+  # A secluded word never passes a login shell, so it travels raw: the space
+  # stays a space instead of becoming quoting the peer would have to undo. The
+  # very same path on the command line does get quoted, which is the contrast
+  # the option exists for.
+  def test_a_secluded_argument_is_not_quoted
+    assert_equal ["rsync", ".", "/srv/my dest"],
+      secluded(Core::Options.new, :sender, sink: "/srv/my dest")
+    assert_equal "'/srv/my dest'", build(rsync: Core::Options.new, sink: "/srv/my dest").last
+  end
+
+  # An empty path is the current directory on the command line, and it has to
+  # stay that on the wire: an empty word would end the list instead.
+  def test_an_empty_sink_becomes_the_full_stop
+    assert_equal ["rsync", ".", "."],
+      secluded(Core::Options.new, :sender, sink: "")
+  end
+
+  # The two halves must not drift: whatever the builder would have written on
+  # the command line is what the connection carries, in the same order.
+  def test_secluded_arguments_are_the_tail_the_builder_would_have_written
+    rsync = Core::Options.new(recursive: true, preserve_times: true,
+      omit_link_times: true, size_only: true)
+    words = secluded(rsync, :sender, sink: "/d")
+    argv = build(rsync: rsync, sink: "/d")
+
+    assert_equal ["ssh", "--", "example.org", "rsync", "--server"], argv.first(5)
+    assert_equal words[1..], argv.last(words.size - 1)
+  end
+
+  def test_a_run_that_did_not_ask_for_secluded_arguments_keeps_its_paths
+    argv = build(rsync: Core::Options.new(recursive: true), sink: "/srv/dest")
+
+    refute_includes argv, "-s"
+    assert_equal "/srv/dest", argv.last
   end
 end

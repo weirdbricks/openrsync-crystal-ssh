@@ -28,6 +28,14 @@ module OpenRsyncCrystalSsh
     # the transfer settles on the lower of the two. From protocol 30 it does
     # change the argv, because the `-e` capability string the core appends is
     # derived from it.
+    #
+    # *protect_args* is rsync's `--secluded-args` (`-s`, `--protect-args`): the
+    # command line stops where rsync stops it and everything after it -- the
+    # value options, the full stop and the paths -- travels over the connection
+    # instead. The argv is what ssh runs, so the words that left the command
+    # line are not lost: `protected_arguments` is the list to write on the
+    # stream, and the two calls belong together or the peer waits for arguments
+    # that never arrive.
     def build(rsync : OpenRsyncCrystalCore::Options,
               mode : Symbol,
               *,
@@ -36,7 +44,8 @@ module OpenRsyncCrystalSsh
               sources : Array(String) = [] of String,
               sink : String? = nil,
               verbose : Int32 = 0,
-              protocol : Int32 = OpenRsyncCrystalCore::Session::DEFAULT_PROTOCOL) : Array(String)
+              protocol : Int32 = OpenRsyncCrystalCore::Session::DEFAULT_PROTOCOL,
+              protect_args : Bool = false) : Array(String)
       # The core decides the order of the ssh words, the host and the remote
       # words (and whether it is safe to add `--` before the host), so it is
       # given the program name and the replacement happens afterwards. That
@@ -49,9 +58,29 @@ module OpenRsyncCrystalSsh
       core = rsync.copy_with(ssh_prog: ssh.program)
       argv = OpenRsyncCrystalCore::ServerArgs.build(core, mode,
         sources: sources, sink: sink, host: host, verbose: verbose,
-        protocol: protocol)
+        protocol: protocol, protect_args: protect_args)
       argv[0, 1] = ssh.argv
       argv
+    end
+
+    # The words a `--secluded-args` run sends over the connection instead of
+    # putting them on the command line, built by the core's own helper so this
+    # side never re-derives an ordering, a spelling or a quoting the peer's
+    # parser has an opinion about. `rsync` itself is the first word, as rsync's
+    # writer puts it (its parser skips `argv[0]`), and the empty word that ends
+    # the list is written by the handshake.
+    #
+    # The words travel raw, with no quoting: no login shell ever sees them, so
+    # a path with a space arrives as it is rather than quoted, which is what
+    # the option is for. They are the same tail `build` would have written on
+    # the command line, in the same order, so the two cannot drift.
+    def protected_arguments(rsync : OpenRsyncCrystalCore::Options,
+                            mode : Symbol,
+                            *,
+                            sources : Array(String) = [] of String,
+                            sink : String? = nil) : Array(String)
+      OpenRsyncCrystalCore::ServerArgs.protected_arguments(rsync, mode,
+        sources: sources, sink: sink)
     end
   end
 end
