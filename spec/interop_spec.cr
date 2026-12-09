@@ -247,6 +247,14 @@ class InteropTest < Minitest::Test
   # first. The deadline is the caller's policy and the real cause, so it wins
   # over the peer's exit status: the timeout reaches the caller even though
   # the peer's death would classify as a `RemoteFailure`.
+  #
+  # The deadline can reach a caller in two shapes, and the core's release moved
+  # which one a read sees. The draining fiber is started by the roles now
+  # (`Sender#run`, `Receiver#run`), not by the handshake, so a read taken
+  # straight off the wire reports the pipe's own `IO::TimeoutError`, while one
+  # taken through the running fiber reports the wire's `StreamError` with that
+  # timeout as its cause. Both are the caller's deadline and neither may be
+  # replaced by the peer's status, so both are covered here.
   STALLED_DEATH = %q(head -c 4; printf '\000\000\000\000'; sleep 1; echo "gone" >&2; exit 7)
 
   def test_a_stalled_peer_that_exits_nonzero_leaves_the_deadline_in_charge
@@ -255,6 +263,7 @@ class InteropTest < Minitest::Test
       error = assert_raises(OpenRsyncCrystalCore::StreamError) do
         OpenRsyncCrystalSsh::Transport.connect(options, :sender,
           host: "example.org", ssh: stand_in(STALLED_DEATH), sink: dest) do |session|
+          session.wire.start_reader
           session.wire.timeout = 200.milliseconds
           session.wire.read_int
         end
@@ -262,6 +271,25 @@ class InteropTest < Minitest::Test
 
       assert_includes error.message.to_s, "timed out"
       assert error.cause.is_a?(IO::TimeoutError), "the caller's deadline is the cause"
+    end
+  end
+
+  # The same deadline, read before the draining fiber exists: the pipe raises
+  # its timeout straight through, so the transport has to recognise a bare
+  # `IO::TimeoutError` as the caller's deadline too rather than let the peer's
+  # nonzero exit be named as the failure.
+  def test_a_deadline_read_before_the_reader_starts_is_the_deadline_too
+    with_trees do |_, dest|
+      options = transfer_options
+      error = assert_raises(IO::TimeoutError) do
+        OpenRsyncCrystalSsh::Transport.connect(options, :sender,
+          host: "example.org", ssh: stand_in(STALLED_DEATH), sink: dest) do |session|
+          session.wire.timeout = 200.milliseconds
+          session.wire.read_int
+        end
+      end
+
+      assert_includes error.message.to_s, "timed out"
     end
   end
 
