@@ -197,6 +197,93 @@ class InteropTest < Minitest::Test
     end
   end
 
+  # `--inc-recursive` carries the file list in chunks during the transfer: a
+  # push writes them, a pull reads them, and the peer only sends them because
+  # the `i` letter asked. The transfer landing the whole tree is the proof that
+  # both halves of the decision agreed -- the letter on the peer's command line
+  # and the session built to read or write what it promised.
+  def test_push_with_a_chunked_file_list
+    with_trees do |source, dest|
+      options = transfer_options
+      log = File.join(File.dirname(dest), "command.txt")
+      chunked = false
+      outcome = OpenRsyncCrystalSsh::Transport.connect(options, :sender,
+        host: "example.org", ssh: recording_stand_in(log), sink: dest,
+        protocol: 31, inc_recurse: true) do |session|
+        Core::Sender.new(session, options, ["#{source}/"]).run
+        chunked = session.inc_recurse?
+      end
+
+      assert_equal 0, outcome.status, outcome.stderr
+      assert chunked, "the session did not settle on a chunked list"
+      assert_same_tree source, dest
+      # Measured against stock rsync 3.5.0: the letter sits first in the
+      # capability string (`-logDtpre.iLsfxCIvu`), which is where the core puts
+      # it too.
+      assert_includes File.read_lines(log), "-e.ifxCv"
+    end
+  end
+
+  def test_pull_with_a_chunked_file_list
+    with_trees do |source, dest|
+      options = transfer_options
+      log = File.join(File.dirname(dest), "command.txt")
+      chunked = false
+      outcome = OpenRsyncCrystalSsh::Transport.connect(options, :receiver,
+        host: "example.org", ssh: recording_stand_in(log), sources: ["#{source}/"],
+        protocol: 31, inc_recurse: true) do |session|
+        Core::Receiver.new(session, options, dest).run
+        chunked = session.inc_recurse?
+      end
+
+      assert_equal 0, outcome.status, outcome.stderr
+      assert chunked, "the session did not settle on a chunked list"
+      assert_same_tree source, dest
+      assert_includes File.read_lines(log), "-e.ifxCv"
+    end
+  end
+
+  # A requested chunked list that the options cannot carry is narrowed, not
+  # refused: the transfer still runs, with one whole list, which is what stock
+  # rsync 3.5.0 does with the same command line.
+  def test_a_delete_before_the_transfer_narrows_the_chunked_list_away
+    with_trees do |source, dest|
+      options = transfer_options.copy_with(del: Core::DeleteMode::Before)
+      chunked = true
+      outcome = OpenRsyncCrystalSsh::Transport.connect(options, :sender,
+        host: "example.org", ssh: stand_in(STAND_IN), sink: dest,
+        protocol: 31, inc_recurse: true) do |session|
+        Core::Sender.new(session, options, ["#{source}/"]).run
+        chunked = session.inc_recurse?
+      end
+
+      assert_equal 0, outcome.status, outcome.stderr
+      refute chunked, "the options cannot carry a list that arrives mid-transfer"
+      assert_same_tree source, dest
+    end
+  end
+
+  # Below protocol 30 the letter has nowhere to go, so the request is refused
+  # before anything is spawned: the stand-in would have written its own argv,
+  # and it never runs.
+  def test_a_chunked_list_below_protocol_30_is_refused_before_ssh_starts
+    with_trees do |source, dest|
+      options = transfer_options
+      log = File.join(File.dirname(dest), "command.txt")
+      error = assert_raises(ArgumentError) do
+        OpenRsyncCrystalSsh::Transport.connect(options, :sender,
+          host: "example.org", ssh: recording_stand_in(log), sink: dest,
+          protocol: 27, inc_recurse: true) do |session|
+          Core::Sender.new(session, options, ["#{source}/"]).run
+        end
+      end
+
+      assert_includes error.message.to_s, "--inc-recursive"
+      refute File.exists?(log), "ssh was started for a request that was refused"
+      assert_empty Dir.children(dest)
+    end
+  end
+
   # The sink is a remote word, so a space in it only survives if the core
   # quoted it before ssh joined the words for the remote login shell.
   def test_push_into_a_sink_whose_path_holds_a_space

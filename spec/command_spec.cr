@@ -10,10 +10,11 @@ class CommandTest < Minitest::Test
                     sink : String? = nil,
                     verbose : Int32 = 0,
                     protocol : Int32 = Core::Session::DEFAULT_PROTOCOL,
-                    protect_args : Bool = false) : Array(String)
+                    protect_args : Bool = false,
+                    inc_recurse : Bool = false) : Array(String)
     OpenRsyncCrystalSsh::Command.build(rsync, mode, host: host, ssh: ssh,
       sources: sources, sink: sink, verbose: verbose, protocol: protocol,
-      protect_args: protect_args)
+      protect_args: protect_args, inc_recurse: inc_recurse)
   end
 
   private def secluded(rsync : Core::Options, mode : Symbol,
@@ -186,5 +187,92 @@ class CommandTest < Minitest::Test
 
     refute_includes argv, "-s"
     assert_equal "/srv/dest", argv.last
+  end
+
+  # `--inc-recursive` asks for a file list that arrives in chunks during the
+  # transfer, which is the `i` letter of the protocol-30 capability string.
+  # Measured: stock rsync 3.5.0 asks its peer for `-logDtpre.iLsfxCIvu` with
+  # the option and `-logDtpre.LsfxCIvu` without it.
+  def test_inc_recurse_asks_for_it_in_the_capability_string
+    letter = "-#{Core::Session.capability_string(31, negotiate: true, inc_recurse: true)}"
+    argv = build(rsync: Core::Options.new(recursive: true), sink: "/d",
+      protocol: 31, inc_recurse: true)
+
+    assert_includes argv, letter
+    assert_equal ["ssh", "--", "example.org", "rsync", "--server", "-r", letter, ".", "/d"], argv
+  end
+
+  # The letter is the same in both directions: rsync sends it whichever side it
+  # is on, and the direction is already named by `--server`/`--sender`.
+  def test_a_pull_asks_for_a_chunked_list_with_the_same_letter
+    letter = "-#{Core::Session.capability_string(31, negotiate: true, inc_recurse: true)}"
+    argv = build(:receiver, rsync: Core::Options.new(recursive: true),
+      sources: ["/srv/src/"], protocol: 31, inc_recurse: true)
+
+    assert_equal ["ssh", "--", "example.org", "rsync", "--server", "--sender",
+                  "-r", letter, ".", "/srv/src/"], argv
+  end
+
+  def test_a_run_that_does_not_ask_for_chunks_carries_no_letter
+    argv = build(rsync: Core::Options.new(recursive: true), sink: "/d", protocol: 31)
+
+    assert_includes argv, "-#{Core::Session.capability_string(31, negotiate: true)}"
+    refute_includes argv, "-#{Core::Session.capability_string(31, negotiate: true, inc_recurse: true)}"
+  end
+
+  # rsync's `set_allow_inc_recurse()`: these runs cannot have a list that
+  # arrives mid-transfer, so the letter is never sent and a chunked transfer
+  # never happens -- the call is narrowed, not refused, which is what stock
+  # rsync does with the same command line.
+  def test_a_delete_timed_before_the_transfer_narrows_the_chunked_list_away
+    rsync = Core::Options.new(recursive: true, del: Core::DeleteMode::Before)
+    argv = build(rsync: rsync, sink: "/d", protocol: 31, inc_recurse: true)
+
+    refute_includes argv, "-#{Core::Session.capability_string(31, negotiate: true, inc_recurse: true)}"
+  end
+
+  def test_a_run_that_walks_nothing_narrows_the_chunked_list_away
+    rsync = Core::Options.new(recursive: false)
+    argv = build(rsync: rsync, sink: "/d", protocol: 31, inc_recurse: true)
+
+    refute_includes argv, "-#{Core::Session.capability_string(31, negotiate: true, inc_recurse: true)}"
+  end
+
+  def test_pruning_empty_directories_narrows_the_chunked_list_away
+    rsync = Core::Options.new(recursive: true, prune_empty: true)
+    argv = build(rsync: rsync, sink: "/d", protocol: 31, inc_recurse: true)
+
+    refute_includes argv, "-#{Core::Session.capability_string(31, negotiate: true, inc_recurse: true)}"
+  end
+
+  # Below protocol 30 there is no capability string for the letter to travel
+  # in, so the request can only be honoured by dropping it. It is refused by
+  # name instead of quietly leaving the caller with a whole list.
+  def test_asking_for_chunks_below_protocol_30_is_refused_by_name
+    error = assert_raises(ArgumentError) do
+      build(rsync: Core::Options.new(recursive: true), sink: "/d",
+        protocol: 27, inc_recurse: true)
+    end
+
+    assert_includes error.message.to_s, "--inc-recursive"
+    assert_includes error.message.to_s, "protocol 27"
+  end
+
+  def test_asking_for_chunks_at_protocol_30_is_the_floor_that_works
+    argv = build(rsync: Core::Options.new(recursive: true), sink: "/d",
+      protocol: 30, inc_recurse: true)
+
+    assert_includes argv, "-#{Core::Session.capability_string(30, negotiate: true, inc_recurse: true)}"
+  end
+
+  # The answer the session has to be built from: the request narrowed by the
+  # core's rule, so the two halves of a chunked transfer can never disagree.
+  def test_the_chunked_list_answer_is_the_core_rule_applied_to_the_request
+    rsync = Core::Options.new(recursive: true)
+
+    assert OpenRsyncCrystalSsh::Command.asks_inc_recurse?(rsync, 31, true)
+    refute OpenRsyncCrystalSsh::Command.asks_inc_recurse?(rsync, 31, false)
+    refute OpenRsyncCrystalSsh::Command.asks_inc_recurse?(Core::Options.new(recursive: true,
+      del: Core::DeleteMode::After), 31, true)
   end
 end

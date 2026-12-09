@@ -76,6 +76,15 @@ module OpenRsyncCrystalSsh
     # them to `Handshake.client(arguments:)` before its first write.
     getter protected_arguments : Array(String)?
 
+    # Whether this run really asks for a chunked file list, which is the answer
+    # both the remote command line and the session are built from
+    # (`Command.asks_inc_recurse?`): false when the caller asked for nothing,
+    # and false when the options cannot carry one either. A caller that builds
+    # its own session after `Transport.open` passes this as
+    # `Session#inc_recurse_requested`, or the session and the peer disagree
+    # about whether the list arrives in chunks.
+    getter? inc_recurse : Bool
+
     @child : OpenRsyncCrystalCore::Transport::Child
     @capture : Capture
     @drained : Channel(Nil)
@@ -104,7 +113,8 @@ module OpenRsyncCrystalSsh
     def initialize(@command : Array(String), *,
                    stderr_limit : Int32 = STDERR_LIMIT,
                    stderr_sink : IO? = nil,
-                   @protected_arguments : Array(String)? = nil)
+                   @protected_arguments : Array(String)? = nil,
+                   @inc_recurse : Bool = false)
       # Built, and so validated, before anything is spawned: a negative
       # `stderr_limit` has to raise ArgumentError with no child to clean up.
       @capture = Capture.new(stderr_limit, stderr_sink)
@@ -124,6 +134,15 @@ module OpenRsyncCrystalSsh
     # on the stream before the version banner, so what they are is reported
     # back on the transport (`#protected_arguments`) for a caller that drives
     # the handshake itself.
+    #
+    # *inc_recurse* asks for a chunked file list, and what that really came to
+    # is reported back the same way (`#inc_recurse?`) for the session such a
+    # caller builds.
+    #
+    # Every decision that can be refused is taken before ssh starts, so a
+    # request this transport cannot honour leaves no child to reap: a protocol
+    # that cannot carry a chunked list is an ArgumentError here, not a transfer
+    # that quietly ran without it.
     def self.open(rsync : OpenRsyncCrystalCore::Options,
                   mode : Symbol,
                   *,
@@ -134,12 +153,15 @@ module OpenRsyncCrystalSsh
                   verbose : Int32 = 0,
                   stderr_sink : IO? = nil,
                   protocol : Int32 = OpenRsyncCrystalCore::Session::DEFAULT_PROTOCOL,
+                  inc_recurse : Bool = false,
                   protect_args : Bool = false) : Transport
+      asked = Command.asks_inc_recurse?(rsync, protocol, inc_recurse)
       command = Command.build(rsync, mode, host: host, ssh: ssh,
         sources: sources, sink: sink, verbose: verbose, protocol: protocol,
-        protect_args: protect_args)
+        inc_recurse: asked, protect_args: protect_args)
       arguments = protected_args(rsync, mode, sources, sink, protect_args)
-      new(command, stderr_sink: stderr_sink, protected_arguments: arguments)
+      new(command, stderr_sink: stderr_sink, protected_arguments: arguments,
+        inc_recurse: asked)
     end
 
     # The secluded-argument words this run owes its peer, or nil when the run
@@ -182,17 +204,22 @@ module OpenRsyncCrystalSsh
                      timeout : Time::Span = DEFAULT_TIMEOUT,
                      stderr_sink : IO? = nil,
                      protocol : Int32 = OpenRsyncCrystalCore::Session::DEFAULT_PROTOCOL,
+                     inc_recurse : Bool = false,
                      protect_args : Bool = false,
                      &) : Outcome
       transport = open(rsync, mode, host: host, ssh: ssh, sources: sources,
         sink: sink, verbose: verbose, stderr_sink: stderr_sink,
-        protocol: protocol, protect_args: protect_args)
+        protocol: protocol, inc_recurse: inc_recurse, protect_args: protect_args)
       begin
+        # A chunked file list is one decision with two halves, so the session is
+        # told the answer the peer's command line was built from rather than
+        # being asked the question a second time.
         session = OpenRsyncCrystalCore::Session.new(
           OpenRsyncCrystalCore::Wire.new(transport), local_version: protocol,
           wants_compression: rsync.compress,
           compression_choice: rsync.compress_choice,
-          compression_level_request: rsync.compress_level)
+          compression_level_request: rsync.compress_level,
+          inc_recurse_requested: transport.inc_recurse?)
         begin
           negotiate(transport, session, timeout)
           # Only a stream failure is the transport's to explain, so only that is

@@ -36,6 +36,14 @@ module OpenRsyncCrystalSsh
     # line are not lost: `protected_arguments` is the list to write on the
     # stream, and the two calls belong together or the peer waits for arguments
     # that never arrive.
+    #
+    # *inc_recurse* is rsync's `--inc-recursive`: ask the peer for a file list
+    # that arrives in chunks during the transfer instead of in one piece before
+    # it. It travels as the `i` letter of the protocol-30 capability string, so
+    # `asks_inc_recurse?` decides what really happens -- the request narrowed by
+    # the core's rule for whether the options and the protocol can carry a
+    # chunked list -- and the session that reads or writes the chunks has to be
+    # built with that same answer.
     def build(rsync : OpenRsyncCrystalCore::Options,
               mode : Symbol,
               *,
@@ -45,6 +53,7 @@ module OpenRsyncCrystalSsh
               sink : String? = nil,
               verbose : Int32 = 0,
               protocol : Int32 = OpenRsyncCrystalCore::Session::DEFAULT_PROTOCOL,
+              inc_recurse : Bool = false,
               protect_args : Bool = false) : Array(String)
       # The core decides the order of the ssh words, the host and the remote
       # words (and whether it is safe to add `--` before the host), so it is
@@ -58,7 +67,9 @@ module OpenRsyncCrystalSsh
       core = rsync.copy_with(ssh_prog: ssh.program)
       argv = OpenRsyncCrystalCore::ServerArgs.build(core, mode,
         sources: sources, sink: sink, host: host, verbose: verbose,
-        protocol: protocol, protect_args: protect_args)
+        protocol: protocol,
+        inc_recurse: asks_inc_recurse?(rsync, protocol, inc_recurse),
+        protect_args: protect_args)
       argv[0, 1] = ssh.argv
       argv
     end
@@ -81,6 +92,49 @@ module OpenRsyncCrystalSsh
                             sink : String? = nil) : Array(String)
       OpenRsyncCrystalCore::ServerArgs.protected_arguments(rsync, mode,
         sources: sources, sink: sink)
+    end
+
+    # The oldest protocol that has the `i` letter at all, which is also the
+    # core's own floor for a chunked file list (`Session#initialize` refuses a
+    # session built to read one below this version).
+    INC_RECURSE_PROTOCOL = 30
+
+    # Whether this run really asks the peer for a chunked file list: the
+    # caller's request narrowed by the core's own answer to whether the options
+    # can carry one (`ServerArgs.asks_for_inc_recurse?`, which ports rsync's
+    # `set_allow_inc_recurse()`).
+    #
+    # The narrowing is rsync's own behaviour rather than a decision taken here.
+    # A run with `--delete-before`, `--delete-after` or a bare `--delete`
+    # cannot have a list that arrives mid-transfer, `--prune-empty-dirs` judges
+    # emptiness across the whole tree, `--append-verify` needs an index the peer
+    # has not retired, and a run with no `-r` walks nothing to chunk; measured
+    # against stock rsync 3.5.0, each of those writes no `i` in its capability
+    # string, and neither does this one. Both halves of the answer -- the letter
+    # on the peer's command line and `Session#inc_recurse_requested` -- come
+    # from here, so a session can never be built to read chunks the peer was
+    # never asked to write.
+    #
+    # The protocol is the one part that is refused instead of narrowed. Below
+    # 30 there is no capability string for the letter to travel in, so a request
+    # made there could only be honoured by quietly dropping it -- and the core
+    # refuses the matching session anyway. A named refusal tells the caller what
+    # they asked for was impossible, which a one-list transfer would not.
+    def asks_inc_recurse?(rsync : OpenRsyncCrystalCore::Options,
+                          protocol : Int32,
+                          requested : Bool = true) : Bool
+      return false unless requested
+
+      if protocol < INC_RECURSE_PROTOCOL
+        raise ArgumentError.new(
+          "refusing --inc-recursive at protocol #{protocol}: a chunked file list " \
+          "is asked for by the `i` letter of the protocol-#{INC_RECURSE_PROTOCOL} " \
+          "capability string, so no version below #{INC_RECURSE_PROTOCOL} can carry " \
+          "the request or the chunks. Ask for protocol #{INC_RECURSE_PROTOCOL} or " \
+          "above, or leave incremental recursion off.")
+      end
+
+      OpenRsyncCrystalCore::ServerArgs.asks_for_inc_recurse?(rsync, protocol)
     end
   end
 end
