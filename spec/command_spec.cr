@@ -265,6 +265,56 @@ class CommandTest < Minitest::Test
     assert_includes argv, "-#{Core::Session.capability_string(30, negotiate: true, inc_recurse: true)}"
   end
 
+  # `--checksum-choice` names the strong checksum instead of letting the
+  # protocol-30 name lists pick one, so it travels to the peer and neither end
+  # exchanges a list. Measured: stock rsync 3.5.0 asks its peer for
+  # `--checksum-choice=md5` as one word; this builder writes the name as its own
+  # word, which is the form rsync's own `server_options()` uses and which the
+  # peer's parser reads the same way.
+  def test_a_named_checksum_travels_as_its_own_word
+    rsync = Core::Options.new(recursive: true, checksum_choice: Core::Checksum::Algorithm::MD5)
+
+    assert_equal ["ssh", "--", "example.org", "rsync", "--server", "-r",
+                  "--checksum-choice", "md5", "-e.fxC", ".", "/srv/dest"],
+      build(rsync: rsync, sink: "/srv/dest", protocol: 31)
+  end
+
+  def test_a_named_checksum_travels_on_a_pull_too
+    rsync = Core::Options.new(recursive: true, checksum_choice: Core::Checksum::Algorithm::XXH64)
+
+    assert_equal ["ssh", "--", "example.org", "rsync", "--server", "--sender", "-r",
+                  "--checksum-choice", "xxh64", "-e.fxC", ".", "/srv/src/"],
+      build(:receiver, rsync: rsync, sources: ["/srv/src/"], protocol: 31)
+  end
+
+  # A named checksum skips the name lists on both ends, so the `v` letter that
+  # asks for them is not sent: a peer that was asked would write a list this
+  # side would then have to read.
+  def test_a_named_checksum_drops_the_negotiation_letter
+    rsync = Core::Options.new(recursive: true, checksum_choice: Core::Checksum::Algorithm::MD5)
+    argv = build(rsync: rsync, sink: "/d", protocol: 31)
+
+    assert_includes argv, "-#{Core::Session.capability_string(31)}"
+    refute_includes argv, "-#{Core::Session.capability_string(31, negotiate: true)}"
+  end
+
+  # A run with no name to trade still asks for the lists, so the two ends can
+  # agree on a method.
+  def test_a_run_without_a_named_checksum_asks_for_the_lists
+    argv = build(rsync: Core::Options.new(recursive: true), sink: "/d", protocol: 31)
+
+    assert_includes argv, "-#{Core::Session.capability_string(31, negotiate: true)}"
+  end
+
+  # Below protocol 30 there is no list to skip, but the name still has to
+  # reach the peer: rsync's own command line carries it at every version.
+  def test_a_named_checksum_travels_below_protocol_30_too
+    rsync = Core::Options.new(recursive: true, checksum_choice: Core::Checksum::Algorithm::MD5)
+
+    assert_includes build(rsync: rsync, sink: "/d", protocol: 27), "--checksum-choice"
+    assert_includes build(rsync: rsync, sink: "/d", protocol: 27), "md5"
+  end
+
   # The answer the session has to be built from: the request narrowed by the
   # core's rule, so the two halves of a chunked transfer can never disagree.
   def test_the_chunked_list_answer_is_the_core_rule_applied_to_the_request

@@ -284,6 +284,57 @@ class InteropTest < Minitest::Test
     end
   end
 
+  # `--checksum-choice` names the strong checksum and skips the name lists on
+  # both ends. The session has to be built with the name too, or it would wait
+  # for a list the peer was never asked to write: the settled digest is what
+  # says the two ends ran the same one, and the tree is what says the digests
+  # were right.
+  def test_push_with_a_named_checksum_skips_the_negotiation
+    with_trees do |source, dest|
+      options = transfer_options.copy_with(checksum_choice: Core::Checksum::Algorithm::MD5)
+      log = File.join(File.dirname(dest), "command.txt")
+      settled = ""
+      negotiated = true
+      outcome = OpenRsyncCrystalSsh::Transport.connect(options, :sender,
+        host: "example.org", ssh: recording_stand_in(log), sink: dest,
+        protocol: 31) do |session|
+        Core::Sender.new(session, options, ["#{source}/"]).run
+        settled = session.checksum_algorithm.name
+        negotiated = session.negotiates_checksum?
+      end
+
+      assert_equal 0, outcome.status, outcome.stderr
+      assert_equal "md5", settled
+      refute negotiated, "a named checksum must not exchange a list"
+      assert_same_tree source, dest
+      lines = File.read_lines(log)
+      assert_includes lines, "--checksum-choice"
+      assert_includes lines, "md5"
+      refute_includes lines, "-e.fxCv", "the lists were still asked for"
+    end
+  end
+
+  # Below protocol 30 there is no list negotiation at all, so the only way the
+  # name reaches both ends is the peer's command line. A digest whose width
+  # differs from the protocol's own (8 bytes for xxh64 against the 16 md4 would
+  # use) is the sharpest check that the session honoured it.
+  def test_pull_with_a_named_checksum_below_protocol_30
+    with_trees do |source, dest|
+      options = transfer_options.copy_with(checksum_choice: Core::Checksum::Algorithm::XXH64)
+      settled = ""
+      outcome = OpenRsyncCrystalSsh::Transport.connect(options, :receiver,
+        host: "example.org", ssh: stand_in(STAND_IN), sources: ["#{source}/"],
+        protocol: 27) do |session|
+        Core::Receiver.new(session, options, dest).run
+        settled = session.checksum_algorithm.name
+      end
+
+      assert_equal 0, outcome.status, outcome.stderr
+      assert_equal "xxh64", settled
+      assert_same_tree source, dest
+    end
+  end
+
   # The sink is a remote word, so a space in it only survives if the core
   # quoted it before ssh joined the words for the remote login shell.
   def test_push_into_a_sink_whose_path_holds_a_space

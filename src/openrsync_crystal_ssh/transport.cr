@@ -193,6 +193,15 @@ module OpenRsyncCrystalSsh
     # `RemoteFailure`) rather than surfacing as a bare end of stream.
     # `protocol` is the version this side announces and therefore the ceiling
     # the handshake negotiates under; the default is the core's own.
+    #
+    # *inc_recurse* asks for a chunked file list and *protect_args* for
+    # `--secluded-args`, and both are forwarded to the command line *and* to the
+    # session or the stream, because a request either one only half honours is
+    # worse than no request: see `Transport.open` for what each reports back.
+    # A checksum named with `--checksum-choice` needs no parameter of its own --
+    # it is a field of the options record, which is also what the peer's command
+    # line is built from -- but it is forwarded to the session here so both ends
+    # skip the name lists together.
     def self.connect(rsync : OpenRsyncCrystalCore::Options,
                      mode : Symbol,
                      *,
@@ -211,15 +220,20 @@ module OpenRsyncCrystalSsh
         sink: sink, verbose: verbose, stderr_sink: stderr_sink,
         protocol: protocol, inc_recurse: inc_recurse, protect_args: protect_args)
       begin
-        # A chunked file list is one decision with two halves, so the session is
-        # told the answer the peer's command line was built from rather than
-        # being asked the question a second time.
+        # Every method the session has to know before it reads a byte comes from
+        # the same record the peer's command line was built from. A chunked file
+        # list is one decision with two halves, so it is read back off the
+        # transport rather than being asked a second time, and a checksum named
+        # with `--checksum-choice` travels on the peer's command line instead of
+        # through the name lists, which only works if this side knows not to
+        # read a list it will never be sent.
         session = OpenRsyncCrystalCore::Session.new(
           OpenRsyncCrystalCore::Wire.new(transport), local_version: protocol,
           wants_compression: rsync.compress,
           compression_choice: rsync.compress_choice,
           compression_level_request: rsync.compress_level,
-          inc_recurse_requested: transport.inc_recurse?)
+          inc_recurse_requested: transport.inc_recurse?,
+          checksum_choice: rsync.checksum_choice)
         begin
           negotiate(transport, session, timeout)
           # Only a stream failure is the transport's to explain, so only that is
