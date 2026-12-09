@@ -29,6 +29,16 @@ It is not a native SSH client. It spawns the system `ssh`, the way
 - **Only ssh-specific words are added.** `-4`/`-6` and the `--` guard are
   added by the core, and only when the program really is ssh (last path
   component `ssh`), matching `fargs_is_ssh()`. Do not duplicate that test.
+- **A request that splits a run in two is forwarded in both halves.** Three of
+  the core's options are not one argv word: `--secluded-args` stops the command
+  line and moves its tail onto the connection, `--inc-recursive` is a letter in
+  the capability string *and* a session built for chunks, and
+  `--checksum-choice` is a word for the peer *and* a session that reads no name
+  list. Each is forwarded here from one decision -- `Command.asks_inc_recurse?`
+  for the chunked list, the core's own `ServerArgs.protected_arguments` for the
+  words, `Options#checksum_choice` for the digest -- so the halves cannot
+  disagree. Forwarding one half is worse than forwarding neither: the peer is
+  left waiting for something that never arrives.
 - **A hostile ssh or remote is not a crash.** Status 255 is ssh's own failure
   and is reported as `ConnectionFailure` with ssh's stderr, never as a bare
   end of stream. A peer that ran the command and then died with any other
@@ -86,6 +96,15 @@ with a space reaches the remote side as one word only because it was quoted.
 The stand-in also lets the specs run a stock `rsync --server` locally, so no
 sshd is needed.
 
+Two variants of it measure rather than just run. `RECORDING` writes its own
+positional parameters -- the host and then the remote words -- to a file, so a
+spec can pin the command line that was really spawned instead of only the argv
+`Command.build` returns; the expectations were taken from a logging `-e` script
+in front of stock rsync 3.5.0. `SNIFFING` keeps the first bytes the client
+writes, which is where `--secluded-args` puts its word list, so the NUL framing
+and the order (words first, version banner second) are pinned against what a
+stock client was measured writing.
+
 ## Deliberate divergences from the C
 
 - **Two pipes, not a socketpair.** openrsync forks, creates a `socketpair`,
@@ -124,5 +143,27 @@ sshd is needed.
   `extra_args` word must be option-shaped or an option's argument, so a stray
   word cannot become the destination host; a wrapper is exempt because its
   option grammar is its own.
+
+- **The secluded words are the server's tail, not the user's command line.**
+  Measured against stock rsync 3.5.0 through a logging stand-in for ssh: its
+  `-s` run sends the words the user typed (`--bwlimit=100`, `--backup-dir`, the
+  path, `--suffix=.old`, `--max-size=1000`, `--temp-dir`, the path, `.`, the
+  destination), while the core sends the tail the server command line would
+  have carried (`rsync`, the direction and list flags, `.`, the paths). Both are
+  read by the peer's own argv parser and the transfers measured identical, push
+  and pull, at 27 and 31; the difference is that the value options that are not
+  part of the tail stay on this side's command line, shell-quoted by the core,
+  instead of all moving across.
+
+- **`--inc-recursive` below protocol 30 is refused, not dropped.** Measured:
+  stock rsync 3.5.0 runs `-a --inc-recursive --protocol=27` happily and simply
+  writes no `i` in its capability string, because there is no capability string
+  at 27. This shard raises `ArgumentError` naming the option instead, for the
+  same reason the core refuses a session built for chunks below 30: the request
+  cannot be honoured at that version at all, so a quiet downgrade would leave
+  the caller with a whole list and no sign that what they asked for was
+  impossible. At 30 and above the request is narrowed exactly as rsync narrows
+  it -- a before- or after-timed `--delete`, no `-r`, `--prune-empty-dirs`,
+  `--append-verify` and `--delay-updates` all keep one whole list.
 
 [core]: https://github.com/weirdbricks/openrsync-crystal-core
