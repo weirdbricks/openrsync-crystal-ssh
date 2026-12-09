@@ -5,3 +5,6 @@
 /doc/
 /lib/
 *.dwarf
+
+# A local development override, never committed: it pins a sibling checkout.
+/shard.override.yml
