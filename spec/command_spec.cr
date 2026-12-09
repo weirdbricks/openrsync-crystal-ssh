@@ -91,7 +91,7 @@ class CommandTest < Minitest::Test
   # At 27 rsync sends no such word at all.
   def test_a_protocol_30_transfer_carries_the_capability_string
     assert_includes build(protocol: 30, sink: "/d"),
-      "-e.#{Core::CompatFlags::CAPABILITIES}"
+      "-#{Core::Session.capability_string(30, negotiate: true)}"
   end
 
   def test_a_protocol_27_transfer_carries_no_capability_string
