@@ -104,16 +104,23 @@ module OpenRsyncCrystalSsh
     # can carry one (`ServerArgs.asks_for_inc_recurse?`, which ports rsync's
     # `set_allow_inc_recurse()`).
     #
-    # The narrowing is rsync's own behaviour rather than a decision taken here.
-    # A run with `--delete-before`, `--delete-after` or a bare `--delete`
-    # cannot have a list that arrives mid-transfer, `--prune-empty-dirs` judges
-    # emptiness across the whole tree, `--append-verify` needs an index the peer
-    # has not retired, and a run with no `-r` walks nothing to chunk; measured
-    # against stock rsync 3.5.0, each of those writes no `i` in its capability
-    # string, and neither does this one. Both halves of the answer -- the letter
-    # on the peer's command line and `Session#inc_recurse_requested` -- come
-    # from here, so a session can never be built to read chunks the peer was
-    # never asked to write.
+    # The narrowing is the core's rule rather than a decision taken here: a run
+    # with `--delete-before`, `--delete-after` or a bare `--delete` cannot have
+    # a list that arrives mid-transfer, `--prune-empty-dirs` judges emptiness
+    # across the whole tree, `--append-verify` needs an index the peer has not
+    # retired, `--delay-updates` needs the whole list to know which renames it
+    # owes, and a run with no `-r` walks nothing to chunk. Both halves of the
+    # answer -- the letter on the peer's command line and
+    # `Session#inc_recurse_requested` -- come from here, so a session can never
+    # be built to read chunks the peer was never asked to write.
+    #
+    # Measured against stock rsync 3.5.0, only the last of those agrees with it:
+    # `-d --inc-recursive --protocol=31` writes `-de.LsfxCIvu`, with no `i`,
+    # while rsync 3.5.0 still writes the letter with `--delete-before`,
+    # `--delete`, `-m`, `--append-verify` and `--delay-updates`. So this is a
+    # divergence from the reference's own command line, kept because it is the
+    # core's answer for what its roles can carry and because the caller can see
+    # the result (`Transport#inc_recurse?`, `Session#inc_recurse?`).
     #
     # The protocol is the one part that is refused instead of narrowed. Below
     # 30 there is no capability string for the letter to travel in, so a request

@@ -244,8 +244,8 @@ class InteropTest < Minitest::Test
   end
 
   # A requested chunked list that the options cannot carry is narrowed, not
-  # refused: the transfer still runs, with one whole list, which is what stock
-  # rsync 3.5.0 does with the same command line.
+  # refused: the transfer still runs, with one whole list. The session is built
+  # from the same answer, so it reads the one list the peer was asked for.
   def test_a_delete_before_the_transfer_narrows_the_chunked_list_away
     with_trees do |source, dest|
       options = transfer_options.copy_with(del: Core::DeleteMode::Before)

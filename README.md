@@ -120,14 +120,15 @@ list is the core's own `ServerArgs.protected_arguments`, unquoted because no
 login shell ever sees it.
 
 `inc_recurse:` is `--inc-recursive`, and what it really comes to is the core's
-own answer to whether the options and the protocol can carry a list that arrives
-mid-transfer (`ServerArgs.asks_for_inc_recurse?`, rsync's
-`set_allow_inc_recurse()`): a run with a before- or after-timed `--delete`, no
-recursion or `--prune-empty-dirs` keeps one whole list, as stock rsync does,
-while a run below protocol 30 is refused by name, because the letter it needs
-does not exist to travel in. Both the letter and the session come from that one
-answer, and a caller driving `Transport.open` passes `transport.inc_recurse?` to
-the session it builds.
+own answer to whether its two roles can carry a list that arrives mid-transfer
+(`ServerArgs.asks_for_inc_recurse?`): a run with a before- or after-timed
+`--delete`, a bare `--delete`, no recursion, `--prune-empty-dirs`,
+`--append-verify` or `--delay-updates` keeps one whole list, which is narrower
+than stock rsync 3.5.0's own command line for all but the no-recursion case. A
+run below protocol 30 is refused by name, because the letter it needs does not
+exist to travel in. Both the letter and the session come from that one answer,
+and a caller driving `Transport.open` passes `transport.inc_recurse?` to the
+session it builds.
 
 `--checksum-choice` needs no parameter: a named digest is `checksum_choice` on
 the core `Options`, which is what puts it on the peer's command line, and the

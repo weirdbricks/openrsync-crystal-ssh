@@ -150,8 +150,9 @@ stock client was measured writing.
   path, `--suffix=.old`, `--max-size=1000`, `--temp-dir`, the path, `.`, the
   destination), while the core sends the tail the server command line would
   have carried (`rsync`, the direction and list flags, `.`, the paths). Both are
-  read by the peer's own argv parser and the transfers measured identical, push
-  and pull, at 27 and 31; the difference is that the value options that are not
+  read by the peer's own argv parser, and the transfers left the same tree
+  either way, push and pull, at 27 and 31; the difference is that the value
+  options that are not
   part of the tail stay on this side's command line, shell-quoted by the core,
   instead of all moving across.
 
@@ -162,8 +163,15 @@ stock client was measured writing.
   same reason the core refuses a session built for chunks below 30: the request
   cannot be honoured at that version at all, so a quiet downgrade would leave
   the caller with a whole list and no sign that what they asked for was
-  impossible. At 30 and above the request is narrowed exactly as rsync narrows
-  it -- a before- or after-timed `--delete`, no `-r`, `--prune-empty-dirs`,
-  `--append-verify` and `--delay-updates` all keep one whole list.
+  impossible. At 30 and above the request is narrowed by the core's own rule
+  (`ServerArgs.asks_for_inc_recurse?`) -- a before- or after-timed `--delete`, a
+  bare `--delete`, no `-r`, `--prune-empty-dirs`, `--append-verify` and
+  `--delay-updates` all keep one whole list. Measured: only the no-`-r` case
+  matches stock rsync 3.5.0, which writes `-de.LsfxCIvu` for `-d
+  --inc-recursive` but still writes the `i` letter with `--delete-before`,
+  `--delete`, `-m`, `--append-verify` and `--delay-updates`. That is the core's
+  call to make (its roles decide what a chunked list can carry) and this shard
+  only keeps the peer and the session on the same answer; what it must not do is
+  send the letter while building a session that will not read the chunks.
 
 [core]: https://github.com/weirdbricks/openrsync-crystal-core

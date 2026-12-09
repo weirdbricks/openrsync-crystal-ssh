@@ -220,10 +220,11 @@ class CommandTest < Minitest::Test
     refute_includes argv, "-#{Core::Session.capability_string(31, negotiate: true, inc_recurse: true)}"
   end
 
-  # rsync's `set_allow_inc_recurse()`: these runs cannot have a list that
-  # arrives mid-transfer, so the letter is never sent and a chunked transfer
-  # never happens -- the call is narrowed, not refused, which is what stock
-  # rsync does with the same command line.
+  # The core's rule for what its roles can carry: these runs keep one whole
+  # list, so the letter is never sent and a chunked transfer never happens --
+  # the call is narrowed, not refused. (Measured, stock rsync 3.5.0 still writes
+  # the letter with `--delete-before`; the no-recursion case below is the one it
+  # agrees with. The divergence and its reason are in AGENTS.md.)
   def test_a_delete_timed_before_the_transfer_narrows_the_chunked_list_away
     rsync = Core::Options.new(recursive: true, del: Core::DeleteMode::Before)
     argv = build(rsync: rsync, sink: "/d", protocol: 31, inc_recurse: true)
