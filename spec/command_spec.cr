@@ -220,16 +220,19 @@ class CommandTest < Minitest::Test
     refute_includes argv, "-#{Core::Session.capability_string(31, negotiate: true, inc_recurse: true)}"
   end
 
-  # The core's rule for what its roles can carry: these runs keep one whole
-  # list, so the letter is never sent and a chunked transfer never happens --
-  # the call is narrowed, not refused. (Measured, stock rsync 3.5.0 still writes
-  # the letter with `--delete-before`; the no-recursion case below is the one it
-  # agrees with. The divergence and its reason are in AGENTS.md.)
-  def test_a_delete_timed_before_the_transfer_narrows_the_chunked_list_away
+  # The core's rule for what its roles can carry, which is the reference's own
+  # asymmetry: a delete timing narrows the list away for a *receiving* side
+  # (a pull, whose peer sends) and not for a sending one (a push).
+  def test_a_delete_timed_before_the_transfer_narrows_a_pull_only
     rsync = Core::Options.new(recursive: true, del: Core::DeleteMode::Before)
-    argv = build(rsync: rsync, sink: "/d", protocol: 31, inc_recurse: true)
+    letter = "-#{Core::Session.capability_string(31, negotiate: true, inc_recurse: true)}"
 
-    refute_includes argv, "-#{Core::Session.capability_string(31, negotiate: true, inc_recurse: true)}"
+    pulled = build(:receiver, rsync: rsync, sources: ["/s"], protocol: 31,
+      inc_recurse: true)
+    refute_includes pulled, letter
+
+    pushed = build(rsync: rsync, sink: "/d", protocol: 31, inc_recurse: true)
+    assert_includes pushed, letter
   end
 
   def test_a_run_that_walks_nothing_narrows_the_chunked_list_away
@@ -239,11 +242,16 @@ class CommandTest < Minitest::Test
     refute_includes argv, "-#{Core::Session.capability_string(31, negotiate: true, inc_recurse: true)}"
   end
 
-  def test_pruning_empty_directories_narrows_the_chunked_list_away
+  def test_pruning_empty_directories_narrows_a_pull_only
     rsync = Core::Options.new(recursive: true, prune_empty: true)
-    argv = build(rsync: rsync, sink: "/d", protocol: 31, inc_recurse: true)
+    letter = "-#{Core::Session.capability_string(31, negotiate: true, inc_recurse: true)}"
 
-    refute_includes argv, "-#{Core::Session.capability_string(31, negotiate: true, inc_recurse: true)}"
+    pulled = build(:receiver, rsync: rsync, sources: ["/s"], protocol: 31,
+      inc_recurse: true)
+    refute_includes pulled, letter
+
+    pushed = build(rsync: rsync, sink: "/d", protocol: 31, inc_recurse: true)
+    assert_includes pushed, letter
   end
 
   # Below protocol 30 there is no capability string for the letter to travel
@@ -321,9 +329,12 @@ class CommandTest < Minitest::Test
   def test_the_chunked_list_answer_is_the_core_rule_applied_to_the_request
     rsync = Core::Options.new(recursive: true)
 
-    assert OpenRsyncCrystalSsh::Command.asks_inc_recurse?(rsync, 31, true)
-    refute OpenRsyncCrystalSsh::Command.asks_inc_recurse?(rsync, 31, false)
-    refute OpenRsyncCrystalSsh::Command.asks_inc_recurse?(Core::Options.new(recursive: true,
-      del: Core::DeleteMode::After), 31, true)
+    assert OpenRsyncCrystalSsh::Command.asks_inc_recurse?(rsync, 31, :receiver, true)
+    refute OpenRsyncCrystalSsh::Command.asks_inc_recurse?(rsync, 31, :receiver, false)
+    # The rule is the reference's own asymmetry: a receiving side loses the
+    # letter for a delete timing, a sending side keeps it.
+    deleting = Core::Options.new(recursive: true, del: Core::DeleteMode::After)
+    refute OpenRsyncCrystalSsh::Command.asks_inc_recurse?(deleting, 31, :receiver, true)
+    assert OpenRsyncCrystalSsh::Command.asks_inc_recurse?(deleting, 31, :sender, true)
   end
 end

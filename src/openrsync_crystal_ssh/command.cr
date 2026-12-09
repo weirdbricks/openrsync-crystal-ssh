@@ -68,7 +68,7 @@ module OpenRsyncCrystalSsh
       argv = OpenRsyncCrystalCore::ServerArgs.build(core, mode,
         sources: sources, sink: sink, host: host, verbose: verbose,
         protocol: protocol,
-        inc_recurse: asks_inc_recurse?(rsync, protocol, inc_recurse),
+        inc_recurse: asks_inc_recurse?(rsync, protocol, mode, inc_recurse),
         protect_args: protect_args)
       argv[0, 1] = ssh.argv
       argv
@@ -114,34 +114,43 @@ module OpenRsyncCrystalSsh
     # `Session#inc_recurse_requested` -- come from here, so a session can never
     # be built to read chunks the peer was never asked to write.
     #
-    # Measured against stock rsync 3.5.0, only the last of those agrees with it:
-    # `-d --inc-recursive --protocol=31` writes `-de.LsfxCIvu`, with no `i`,
-    # while rsync 3.5.0 still writes the letter with `--delete-before`,
-    # `--delete`, `-m`, `--append-verify` and `--delay-updates`. So this is a
-    # divergence from the reference's own command line, kept because it is the
-    # core's answer for what its roles can carry and because the caller can see
-    # the result (`Transport#inc_recurse?`, `Session#inc_recurse?`).
+    # *mode* is the direction, because the core's rule is the reference's own
+    # asymmetry: a receiving side loses the letter for `--delete-before`,
+    # `--delete-after`, `--delay-updates` and `-m`, a sending side does not, a
+    # bare `--delete` is settled by the protocol the run announces, and
+    # `--use-qsort` or a run with no `-r` loses it in both directions. What is
+    # still narrower than stock rsync 3.5.0 is `--append-verify`, which the
+    # reference keeps the letter for and whose redo round under chunked framing
+    # this port cannot serve yet, and `--list-only`, whose listing is read as one
+    # list here. Both are the core's answer and the caller can see the result
+    # (`Transport#inc_recurse?`, `Session#inc_recurse?`).
     #
-    # The protocol is the one part that is refused instead of narrowed. Below
-    # 30 there is no capability string for the letter to travel in, so a request
-    # made there could only be honoured by quietly dropping it -- and the core
-    # refuses the matching session anyway. A named refusal tells the caller that
-    # what they asked for was impossible, which a one-list transfer would not.
+    # The one part of the answer a caller can make before it knows the
+    # direction: the protocol. Below 30 there is no capability string for the
+    # letter to travel in, so a request made there could only be honoured by
+    # quietly dropping it -- and the core refuses the matching session anyway. A
+    # named refusal tells the caller that what they asked for was impossible,
+    # which a one-list transfer would not.
+    def require_inc_recurse_protocol!(protocol : Int32) : Nil
+      return if protocol >= INC_RECURSE_PROTOCOL
+
+      raise ArgumentError.new(
+        "refusing --inc-recursive at protocol #{protocol}: a chunked file list " \
+        "is asked for by the `i` letter of the protocol-#{INC_RECURSE_PROTOCOL} " \
+        "capability string, so no version below #{INC_RECURSE_PROTOCOL} can carry " \
+        "the request or the chunks. Ask for protocol #{INC_RECURSE_PROTOCOL} or " \
+        "above, or leave incremental recursion off.")
+    end
+
     def asks_inc_recurse?(rsync : OpenRsyncCrystalCore::Options,
                           protocol : Int32,
+                          mode : Symbol = :sender,
                           requested : Bool = true) : Bool
       return false unless requested
+      require_inc_recurse_protocol!(protocol)
 
-      if protocol < INC_RECURSE_PROTOCOL
-        raise ArgumentError.new(
-          "refusing --inc-recursive at protocol #{protocol}: a chunked file list " \
-          "is asked for by the `i` letter of the protocol-#{INC_RECURSE_PROTOCOL} " \
-          "capability string, so no version below #{INC_RECURSE_PROTOCOL} can carry " \
-          "the request or the chunks. Ask for protocol #{INC_RECURSE_PROTOCOL} or " \
-          "above, or leave incremental recursion off.")
-      end
-
-      OpenRsyncCrystalCore::ServerArgs.asks_for_inc_recurse?(rsync, protocol)
+      OpenRsyncCrystalCore::ServerArgs.asks_for_inc_recurse?(
+        rsync, protocol, OpenRsyncCrystalCore::TransferRole.for(mode))
     end
   end
 end

@@ -222,10 +222,12 @@ class TransportTest < Minitest::Test
   end
 
   def test_open_narrows_a_chunked_list_the_options_cannot_carry
+    # The rule is the reference's asymmetry: a delete timing narrows a pull's
+    # list away and leaves a push's alone.
     transport = OpenRsyncCrystalSsh::Transport.open(
       Core::Options.new(recursive: true, del: Core::DeleteMode::Before),
-      :sender, host: "example.org", ssh: SshOptions.new(program: "/bin/true"),
-      sink: "/d", protocol: 31, inc_recurse: true)
+      :receiver, host: "example.org", ssh: SshOptions.new(program: "/bin/true"),
+      sources: ["/s"], protocol: 31, inc_recurse: true)
 
     refute transport.inc_recurse?
     transport.close

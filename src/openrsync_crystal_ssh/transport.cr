@@ -155,7 +155,7 @@ module OpenRsyncCrystalSsh
                   protocol : Int32 = OpenRsyncCrystalCore::Session::DEFAULT_PROTOCOL,
                   inc_recurse : Bool = false,
                   protect_args : Bool = false) : Transport
-      asked = Command.asks_inc_recurse?(rsync, protocol, inc_recurse)
+      asked = Command.asks_inc_recurse?(rsync, protocol, mode, inc_recurse)
       command = Command.build(rsync, mode, host: host, ssh: ssh,
         sources: sources, sink: sink, verbose: verbose, protocol: protocol,
         inc_recurse: asked, protect_args: protect_args)
