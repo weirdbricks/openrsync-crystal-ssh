@@ -67,6 +67,24 @@ module OpenRsyncCrystalSsh
     # The argv ssh was started with.
     getter command : Array(String)
 
+    # The words a `--secluded-args` run has to write on the connection before
+    # anything else, or nil when this run did not ask for it. They are the
+    # command line's tail -- the value options, the full stop and the paths --
+    # as the core built it (`Command.protected_arguments`), and they travel to
+    # the peer raw, ended by an empty word. `Transport.connect` writes them
+    # itself; a caller that drives the handshake with `Transport.open` passes
+    # them to `Handshake.client(arguments:)` before its first write.
+    getter protected_arguments : Array(String)?
+
+    # Whether this run really asks for a chunked file list, which is the answer
+    # both the remote command line and the session are built from
+    # (`Command.asks_inc_recurse?`): false when the caller asked for nothing,
+    # and false when the options cannot carry one either. A caller that builds
+    # its own session after `Transport.open` passes this as
+    # `Session#inc_recurse_requested`, or the session and the peer disagree
+    # about whether the list arrives in chunks.
+    getter? inc_recurse : Bool
+
     @child : OpenRsyncCrystalCore::Transport::Child
     @capture : Capture
     @drained : Channel(Nil)
@@ -94,7 +112,9 @@ module OpenRsyncCrystalSsh
     # guarantees this for the callers that use it.
     def initialize(@command : Array(String), *,
                    stderr_limit : Int32 = STDERR_LIMIT,
-                   stderr_sink : IO? = nil)
+                   stderr_sink : IO? = nil,
+                   @protected_arguments : Array(String)? = nil,
+                   @inc_recurse : Bool = false)
       # Built, and so validated, before anything is spawned: a negative
       # `stderr_limit` has to raise ArgumentError with no child to clean up.
       @capture = Capture.new(stderr_limit, stderr_sink)
@@ -108,6 +128,21 @@ module OpenRsyncCrystalSsh
 
     # Builds the command line for this mode and host and starts ssh. Nothing is
     # sent yet: the caller drives the protocol over the returned stream.
+    #
+    # *protect_args* is the one half of a `--secluded-args` run that the argv
+    # cannot carry: the words it took off the command line have to be written
+    # on the stream before the version banner, so what they are is reported
+    # back on the transport (`#protected_arguments`) for a caller that drives
+    # the handshake itself.
+    #
+    # *inc_recurse* asks for a chunked file list, and what that really came to
+    # is reported back the same way (`#inc_recurse?`) for the session such a
+    # caller builds.
+    #
+    # Every decision that can be refused is taken before ssh starts, so a
+    # request this transport cannot honour leaves no child to reap: a protocol
+    # that cannot carry a chunked list is an ArgumentError here, not a transfer
+    # that quietly ran without it.
     def self.open(rsync : OpenRsyncCrystalCore::Options,
                   mode : Symbol,
                   *,
@@ -117,10 +152,29 @@ module OpenRsyncCrystalSsh
                   sink : String? = nil,
                   verbose : Int32 = 0,
                   stderr_sink : IO? = nil,
-                  protocol : Int32 = OpenRsyncCrystalCore::Session::DEFAULT_PROTOCOL) : Transport
-      new(Command.build(rsync, mode, host: host, ssh: ssh,
-        sources: sources, sink: sink, verbose: verbose, protocol: protocol),
-        stderr_sink: stderr_sink)
+                  protocol : Int32 = OpenRsyncCrystalCore::Session::DEFAULT_PROTOCOL,
+                  inc_recurse : Bool = false,
+                  protect_args : Bool = false) : Transport
+      asked = Command.asks_inc_recurse?(rsync, protocol, inc_recurse)
+      command = Command.build(rsync, mode, host: host, ssh: ssh,
+        sources: sources, sink: sink, verbose: verbose, protocol: protocol,
+        inc_recurse: asked, protect_args: protect_args)
+      arguments = protected_args(rsync, mode, sources, sink, protect_args)
+      new(command, stderr_sink: stderr_sink, protected_arguments: arguments,
+        inc_recurse: asked)
+    end
+
+    # The secluded-argument words this run owes its peer, or nil when the run
+    # did not ask for them. Built before ssh starts, so a `--secluded-args` run
+    # can never reach the spawn without the list it will have to write.
+    private def self.protected_args(rsync : OpenRsyncCrystalCore::Options,
+                                    mode : Symbol,
+                                    sources : Array(String),
+                                    sink : String?,
+                                    protect_args : Bool) : Array(String)?
+      return unless protect_args
+
+      Command.protected_arguments(rsync, mode, sources: sources, sink: sink)
     end
 
     # Builds the command line, starts ssh, runs the client half of the opening
@@ -139,6 +193,15 @@ module OpenRsyncCrystalSsh
     # `RemoteFailure`) rather than surfacing as a bare end of stream.
     # `protocol` is the version this side announces and therefore the ceiling
     # the handshake negotiates under; the default is the core's own.
+    #
+    # *inc_recurse* asks for a chunked file list and *protect_args* for
+    # `--secluded-args`, and both are forwarded to the command line *and* to the
+    # session or the stream, because a request either one only half honours is
+    # worse than no request: see `Transport.open` for what each reports back.
+    # A checksum named with `--checksum-choice` needs no parameter of its own --
+    # it is a field of the options record, which is also what the peer's command
+    # line is built from -- but it is forwarded to the session here so both ends
+    # skip the name lists together.
     def self.connect(rsync : OpenRsyncCrystalCore::Options,
                      mode : Symbol,
                      *,
@@ -150,16 +213,27 @@ module OpenRsyncCrystalSsh
                      timeout : Time::Span = DEFAULT_TIMEOUT,
                      stderr_sink : IO? = nil,
                      protocol : Int32 = OpenRsyncCrystalCore::Session::DEFAULT_PROTOCOL,
+                     inc_recurse : Bool = false,
+                     protect_args : Bool = false,
                      &) : Outcome
       transport = open(rsync, mode, host: host, ssh: ssh, sources: sources,
         sink: sink, verbose: verbose, stderr_sink: stderr_sink,
-        protocol: protocol)
+        protocol: protocol, inc_recurse: inc_recurse, protect_args: protect_args)
       begin
+        # Every method the session has to know before it reads a byte comes from
+        # the same record the peer's command line was built from. A chunked file
+        # list is one decision with two halves, so it is read back off the
+        # transport rather than being asked a second time, and a checksum named
+        # with `--checksum-choice` travels on the peer's command line instead of
+        # through the name lists, which only works if this side knows not to
+        # read a list it will never be sent.
         session = OpenRsyncCrystalCore::Session.new(
           OpenRsyncCrystalCore::Wire.new(transport), local_version: protocol,
           wants_compression: rsync.compress,
           compression_choice: rsync.compress_choice,
-          compression_level_request: rsync.compress_level)
+          compression_level_request: rsync.compress_level,
+          inc_recurse_requested: transport.inc_recurse?,
+          checksum_choice: rsync.checksum_choice)
         begin
           negotiate(transport, session, timeout)
           # Only a stream failure is the transport's to explain, so only that is
@@ -220,7 +294,12 @@ module OpenRsyncCrystalSsh
                                timeout : Time::Span) : Nil
       session.wire.timeout = timeout
       begin
-        OpenRsyncCrystalCore::Handshake.client(session)
+        # A `--secluded-args` run writes its word list before the version
+        # banner, which is where a stock rsync 3.5.0 client puts it: a peer
+        # told `-s` reads its arguments first and its version second. Nil for a
+        # run that did not ask for it, and then nothing is written at all.
+        OpenRsyncCrystalCore::Handshake.client(session,
+          arguments: transport.protected_arguments)
       ensure
         session.wire.timeout = nil
       end

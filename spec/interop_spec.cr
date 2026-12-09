@@ -16,6 +16,17 @@ class InteropTest < Minitest::Test
   # phrase an argv.
   STAND_IN = %q(host="$1"; shift; exec /bin/sh -c "$*")
 
+  # The stand-in that also records the command line ssh would have run. Its
+  # positional parameters are the host and then the remote words, so writing
+  # them out is a direct measurement of what this shard asked the peer to
+  # execute -- the same line a logging `-e` script shows for stock rsync.
+  RECORDING = %q(printf '%s\n' "$@" > 'LOGFILE'; host="$1"; shift; exec /bin/sh -c "$*")
+
+  # The stand-in that records the first bytes the client writes and then dies:
+  # a `--secluded-args` run puts its word list there, before the version
+  # banner.
+  SNIFFING = %q(printf '%s\n' "$@" > 'LOGFILE.argv'; timeout 2 cat > 'LOGFILE.stream'; exit 255)
+
   # The same stand-in, but chatty on stderr, the way a real ssh is about keys
   # and known hosts while the transfer runs.
   BANNER = %q(echo "Warning: Permanently added 'example.org' to the known hosts." >&2; host="$1"; shift; exec /bin/sh -c "$*")
@@ -85,6 +96,241 @@ class InteropTest < Minitest::Test
 
       assert_equal 0, outcome.status, outcome.stderr
       assert_equal 31, settled
+      assert_same_tree source, dest
+    end
+  end
+
+  # `--secluded-args` (`-s`) moves the tail of the remote command line onto the
+  # connection. The stock rsync 3.5.0 server the stand-in runs parses the words
+  # there, so a transfer that lands the whole tree is the proof that they
+  # arrived in the shape its parser wants.
+  def test_push_over_secluded_arguments
+    with_trees do |source, dest|
+      options = transfer_options
+      log = File.join(File.dirname(dest), "command.txt")
+      outcome = OpenRsyncCrystalSsh::Transport.connect(options, :sender,
+        host: "example.org", ssh: recording_stand_in(log), sink: dest,
+        protocol: 31, protect_args: true) do |session|
+        Core::Sender.new(session, options, ["#{source}/"]).run
+      end
+
+      assert_equal 0, outcome.status, outcome.stderr
+      assert_equal "", outcome.stderr
+      assert_same_tree source, dest
+      # Measured against stock rsync 3.5.0: `-a -s` asks its peer for
+      # `rsync --server -s...` and nothing follows the letter, so no path is on
+      # this line at all. The paths went over the connection instead.
+      assert_equal ["example.org", "rsync", "--server", "-l", "-p", "-r", "-t",
+                    "-e.fxCv", "-s"], File.read_lines(log)
+    end
+  end
+
+  def test_pull_over_secluded_arguments
+    with_trees do |source, dest|
+      options = transfer_options
+      log = File.join(File.dirname(dest), "command.txt")
+      outcome = OpenRsyncCrystalSsh::Transport.connect(options, :receiver,
+        host: "example.org", ssh: recording_stand_in(log), sources: ["#{source}/"],
+        protocol: 31, protect_args: true) do |session|
+        Core::Receiver.new(session, options, dest).run
+      end
+
+      assert_equal 0, outcome.status, outcome.stderr
+      assert_same_tree source, dest
+      assert_equal ["example.org", "rsync", "--server", "--sender", "-l", "-p",
+                    "-r", "-t", "-e.fxCv", "-s"], File.read_lines(log)
+    end
+  end
+
+  # The point of the option: a path never passes the remote login shell, so a
+  # space in it needs no quoting and cannot be split. The recorded command line
+  # has no path on it, and the tree lands under the spaced name.
+  def test_a_secluded_push_into_a_sink_whose_path_holds_a_space
+    with_trees do |source, dest|
+      spaced = File.join(File.dirname(dest), "a dest")
+      options = transfer_options
+      log = File.join(File.dirname(dest), "command.txt")
+      outcome = OpenRsyncCrystalSsh::Transport.connect(options, :sender,
+        host: "example.org", ssh: recording_stand_in(log), sink: spaced,
+        protocol: 31, protect_args: true) do |session|
+        Core::Sender.new(session, options, ["#{source}/"]).run
+      end
+
+      assert_equal 0, outcome.status, outcome.stderr
+      assert_same_tree source, spaced
+      assert_equal "-s", File.read_lines(log).last
+    end
+  end
+
+  # What actually goes on the wire first, measured off the connection rather
+  # than inferred: the word list one word per NUL, ended by an empty word, and
+  # only then the version banner. Stock rsync 3.5.0 opens with
+  # `rsync\0.\0<dest>\0\0` for the same run, and this side has to match it or
+  # a peer told `-s` reads the version as an argument.
+  def test_secluded_arguments_are_written_before_the_version_banner
+    with_trees do |_, dest|
+      options = transfer_options
+      log = File.join(File.dirname(dest), "capture")
+      assert_raises(OpenRsyncCrystalSsh::ConnectionFailure) do
+        OpenRsyncCrystalSsh::Transport.connect(options, :sender,
+          host: "example.org", ssh: sniffing_stand_in(log), sink: dest,
+          protocol: 31, protect_args: true) do |session|
+          session.wire.read_int
+        end
+      end
+
+      words = OpenRsyncCrystalSsh::Command.protected_arguments(options, :sender, sink: dest)
+      expected = String.build do |io|
+        words.each { |word| io << word << '\0' }
+        io << '\0'
+      end
+      stream = File.read("#{log}.stream")
+
+      assert stream.starts_with?(expected), "the word list did not open the stream"
+      # The version banner follows the empty word that ends the list.
+      version = IO::ByteFormat::LittleEndian.decode(Int32,
+        stream.to_slice[expected.bytesize, 4])
+      assert_equal 31, version
+      # The paths never reached the command line, which is why the list has to
+      # carry them.
+      refute_includes File.read_lines("#{log}.argv"), dest
+    end
+  end
+
+  # `--inc-recursive` carries the file list in chunks during the transfer: a
+  # push writes them, a pull reads them, and the peer only sends them because
+  # the `i` letter asked. The transfer landing the whole tree is the proof that
+  # both halves of the decision agreed -- the letter on the peer's command line
+  # and the session built to read or write what it promised.
+  def test_push_with_a_chunked_file_list
+    with_trees do |source, dest|
+      options = transfer_options
+      log = File.join(File.dirname(dest), "command.txt")
+      chunked = false
+      outcome = OpenRsyncCrystalSsh::Transport.connect(options, :sender,
+        host: "example.org", ssh: recording_stand_in(log), sink: dest,
+        protocol: 31, inc_recurse: true) do |session|
+        Core::Sender.new(session, options, ["#{source}/"]).run
+        chunked = session.inc_recurse?
+      end
+
+      assert_equal 0, outcome.status, outcome.stderr
+      assert chunked, "the session did not settle on a chunked list"
+      assert_same_tree source, dest
+      # Measured against stock rsync 3.5.0: the letter sits first in the
+      # capability string (`-logDtpre.iLsfxCIvu`), which is where the core puts
+      # it too.
+      assert_includes File.read_lines(log), "-e.ifxCv"
+    end
+  end
+
+  def test_pull_with_a_chunked_file_list
+    with_trees do |source, dest|
+      options = transfer_options
+      log = File.join(File.dirname(dest), "command.txt")
+      chunked = false
+      outcome = OpenRsyncCrystalSsh::Transport.connect(options, :receiver,
+        host: "example.org", ssh: recording_stand_in(log), sources: ["#{source}/"],
+        protocol: 31, inc_recurse: true) do |session|
+        Core::Receiver.new(session, options, dest).run
+        chunked = session.inc_recurse?
+      end
+
+      assert_equal 0, outcome.status, outcome.stderr
+      assert chunked, "the session did not settle on a chunked list"
+      assert_same_tree source, dest
+      assert_includes File.read_lines(log), "-e.ifxCv"
+    end
+  end
+
+  # A requested chunked list that the options cannot carry is narrowed, not
+  # refused: the transfer still runs, with one whole list. The session is built
+  # from the same answer, so it reads the one list the peer was asked for.
+  def test_a_delete_before_the_transfer_narrows_the_chunked_list_away
+    with_trees do |source, dest|
+      options = transfer_options.copy_with(del: Core::DeleteMode::Before)
+      chunked = true
+      outcome = OpenRsyncCrystalSsh::Transport.connect(options, :sender,
+        host: "example.org", ssh: stand_in(STAND_IN), sink: dest,
+        protocol: 31, inc_recurse: true) do |session|
+        Core::Sender.new(session, options, ["#{source}/"]).run
+        chunked = session.inc_recurse?
+      end
+
+      assert_equal 0, outcome.status, outcome.stderr
+      refute chunked, "the options cannot carry a list that arrives mid-transfer"
+      assert_same_tree source, dest
+    end
+  end
+
+  # Below protocol 30 the letter has nowhere to go, so the request is refused
+  # before anything is spawned: the stand-in would have written its own argv,
+  # and it never runs.
+  def test_a_chunked_list_below_protocol_30_is_refused_before_ssh_starts
+    with_trees do |source, dest|
+      options = transfer_options
+      log = File.join(File.dirname(dest), "command.txt")
+      error = assert_raises(ArgumentError) do
+        OpenRsyncCrystalSsh::Transport.connect(options, :sender,
+          host: "example.org", ssh: recording_stand_in(log), sink: dest,
+          protocol: 27, inc_recurse: true) do |session|
+          Core::Sender.new(session, options, ["#{source}/"]).run
+        end
+      end
+
+      assert_includes error.message.to_s, "--inc-recursive"
+      refute File.exists?(log), "ssh was started for a request that was refused"
+      assert_empty Dir.children(dest)
+    end
+  end
+
+  # `--checksum-choice` names the strong checksum and skips the name lists on
+  # both ends. The session has to be built with the name too, or it would wait
+  # for a list the peer was never asked to write: the settled digest is what
+  # says the two ends ran the same one, and the tree is what says the digests
+  # were right.
+  def test_push_with_a_named_checksum_skips_the_negotiation
+    with_trees do |source, dest|
+      options = transfer_options.copy_with(checksum_choice: Core::Checksum::Algorithm::MD5)
+      log = File.join(File.dirname(dest), "command.txt")
+      settled = ""
+      negotiated = true
+      outcome = OpenRsyncCrystalSsh::Transport.connect(options, :sender,
+        host: "example.org", ssh: recording_stand_in(log), sink: dest,
+        protocol: 31) do |session|
+        Core::Sender.new(session, options, ["#{source}/"]).run
+        settled = session.checksum_algorithm.name
+        negotiated = session.negotiates_checksum?
+      end
+
+      assert_equal 0, outcome.status, outcome.stderr
+      assert_equal "md5", settled
+      refute negotiated, "a named checksum must not exchange a list"
+      assert_same_tree source, dest
+      lines = File.read_lines(log)
+      assert_includes lines, "--checksum-choice"
+      assert_includes lines, "md5"
+      refute_includes lines, "-e.fxCv", "the lists were still asked for"
+    end
+  end
+
+  # Below protocol 30 there is no list negotiation at all, so the only way the
+  # name reaches both ends is the peer's command line. A digest whose width
+  # differs from the protocol's own (8 bytes for xxh64 against the 16 md4 would
+  # use) is the sharpest check that the session honoured it.
+  def test_pull_with_a_named_checksum_below_protocol_30
+    with_trees do |source, dest|
+      options = transfer_options.copy_with(checksum_choice: Core::Checksum::Algorithm::XXH64)
+      settled = ""
+      outcome = OpenRsyncCrystalSsh::Transport.connect(options, :receiver,
+        host: "example.org", ssh: stand_in(STAND_IN), sources: ["#{source}/"],
+        protocol: 27) do |session|
+        Core::Receiver.new(session, options, dest).run
+        settled = session.checksum_algorithm.name
+      end
+
+      assert_equal 0, outcome.status, outcome.stderr
+      assert_equal "xxh64", settled
       assert_same_tree source, dest
     end
   end
@@ -247,6 +493,14 @@ class InteropTest < Minitest::Test
   # first. The deadline is the caller's policy and the real cause, so it wins
   # over the peer's exit status: the timeout reaches the caller even though
   # the peer's death would classify as a `RemoteFailure`.
+  #
+  # The deadline can reach a caller in two shapes, and the core's release moved
+  # which one a read sees. The draining fiber is started by the roles now
+  # (`Sender#run`, `Receiver#run`), not by the handshake, so a read taken
+  # straight off the wire reports the pipe's own `IO::TimeoutError`, while one
+  # taken through the running fiber reports the wire's `StreamError` with that
+  # timeout as its cause. Both are the caller's deadline and neither may be
+  # replaced by the peer's status, so both are covered here.
   STALLED_DEATH = %q(head -c 4; printf '\000\000\000\000'; sleep 1; echo "gone" >&2; exit 7)
 
   def test_a_stalled_peer_that_exits_nonzero_leaves_the_deadline_in_charge
@@ -255,6 +509,7 @@ class InteropTest < Minitest::Test
       error = assert_raises(OpenRsyncCrystalCore::StreamError) do
         OpenRsyncCrystalSsh::Transport.connect(options, :sender,
           host: "example.org", ssh: stand_in(STALLED_DEATH), sink: dest) do |session|
+          session.wire.start_reader
           session.wire.timeout = 200.milliseconds
           session.wire.read_int
         end
@@ -262,6 +517,25 @@ class InteropTest < Minitest::Test
 
       assert_includes error.message.to_s, "timed out"
       assert error.cause.is_a?(IO::TimeoutError), "the caller's deadline is the cause"
+    end
+  end
+
+  # The same deadline, read before the draining fiber exists: the pipe raises
+  # its timeout straight through, so the transport has to recognise a bare
+  # `IO::TimeoutError` as the caller's deadline too rather than let the peer's
+  # nonzero exit be named as the failure.
+  def test_a_deadline_read_before_the_reader_starts_is_the_deadline_too
+    with_trees do |_, dest|
+      options = transfer_options
+      error = assert_raises(IO::TimeoutError) do
+        OpenRsyncCrystalSsh::Transport.connect(options, :sender,
+          host: "example.org", ssh: stand_in(STALLED_DEATH), sink: dest) do |session|
+          session.wire.timeout = 200.milliseconds
+          session.wire.read_int
+        end
+      end
+
+      assert_includes error.message.to_s, "timed out"
     end
   end
 
@@ -389,6 +663,17 @@ class InteropTest < Minitest::Test
   # way a remote login shell would see it.
   private def stand_in(body : String) : SshOptions
     SshOptions.new(program: "/bin/sh", extra_args: ["-c", body, "stand-in"])
+  end
+
+  # The stand-in that leaves its argv in *log*.
+  private def recording_stand_in(log : String) : SshOptions
+    stand_in(RECORDING.gsub("LOGFILE", log))
+  end
+
+  # The stand-in that leaves its argv and the first bytes it was sent beside
+  # *log*: `<log>.argv` and `<log>.stream`.
+  private def sniffing_stand_in(log : String) : SshOptions
+    stand_in(SNIFFING.gsub("LOGFILE", log))
   end
 
   # The flags every interop check needs: recurse, and keep the attributes a

@@ -39,6 +39,13 @@ a peer that will not go):
 - **The remote command line stays the core's.** `ServerArgs` still decides the
   `--server`/`--sender` flags, the shared flags and the quoting of the paths a
   remote login shell will split.
+- **The requests that split a run in two are forwarded in both halves.**
+  `--secluded-args` stops the command line and moves its tail onto the
+  connection, `--inc-recursive` is a letter in the capability string plus a
+  session built for chunks, and `--checksum-choice` is a word for the peer plus
+  a session that reads no name list. Each one is asked for through this shard
+  and the answer always comes from a single decision, because half of any of
+  them leaves the peer waiting for something that never arrives.
 - **stderr is drained, not left to fill.** ssh writes warnings about keys and
   known hosts while the transfer is busy; a pipe nobody reads would stop ssh
   writing. The bytes go into a bounded copy (`stderr_text`, `stderr_dropped`)
@@ -93,6 +100,41 @@ string from protocol 30 on. Compression is not a switch here either: the
 `compress` flag on the core `Options` is what asks for the negotiated method,
 which is why the session is built from those options.
 
+Three options are neither a flag on `Options` nor a plain argv word, so each is
+a parameter of its own and is forwarded to both halves of the run:
+
+```crystal
+OpenRsyncCrystalSsh::Transport.connect(options, :sender, host: "example.org",
+  sink: "/srv/dest",
+  protect_args: true,          # --secluded-args: the tail travels over the connection
+  inc_recurse: true,           # --inc-recursive: the file list arrives in chunks
+  protocol: 31) { |session| ... }
+```
+
+`protect_args:` is rsync's `--secluded-args` (`-s`, `--protect-args`). The
+command line stops where rsync stops it, so `Transport.connect` writes the words
+it would have carried on the stream before the version banner; a caller that
+drives `Transport.open` itself passes `transport.protected_arguments` to
+`Handshake.client(session, arguments: ...)` before its first write, and that
+list is the core's own `ServerArgs.protected_arguments`, unquoted because no
+login shell ever sees it.
+
+`inc_recurse:` is `--inc-recursive`, and what it really comes to is the core's
+own answer to whether its two roles can carry a list that arrives mid-transfer
+(`ServerArgs.asks_for_inc_recurse?`): a run with a before- or after-timed
+`--delete`, a bare `--delete`, no recursion, `--prune-empty-dirs`,
+`--append-verify` or `--delay-updates` keeps one whole list, which is narrower
+than stock rsync 3.5.0's own command line for all but the no-recursion case. A
+run below protocol 30 is refused by name, because the letter it needs does not
+exist to travel in. Both the letter and the session come from that one answer,
+and a caller driving `Transport.open` passes `transport.inc_recurse?` to the
+session it builds.
+
+`--checksum-choice` needs no parameter: a named digest is `checksum_choice` on
+the core `Options`, which is what puts it on the peer's command line, and the
+session is built from the same record so neither end writes or reads a name
+list. It works at every protocol, including below 30 where no list exists.
+
 How ssh is invoked is a separate record, so the remote command line is never
 confused with the way it is carried:
 
@@ -113,9 +155,9 @@ OpenRsyncCrystalSsh::Transport.connect(options, :sender, host: "example.org",
 
 Crystal >= 1.21.0, and `ssh` on `PATH` (or named by `Options#program`). The
 test suite spawns stock `rsync` as the reference peer, so it must be on `PATH`
-too. The core dependency is tracked at `branch: main` and pinned by
-`shard.lock`, so `shards install` keeps the two in step; `shards update` moves
-the core.
+too. The core dependency is pinned to a release tag (`v0.3.0`) and recorded by
+`shard.lock`, so `shards install` keeps the two in step; `shards update
+openrsync-crystal-core` moves the core and rewrites the lock.
 
 ## Commands
 
