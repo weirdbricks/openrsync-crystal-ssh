@@ -10,5 +10,5 @@ shards:
 
   openrsync-crystal-core:
     git: https://github.com/weirdbricks/openrsync-crystal-core.git
-    version: 0.5.0+git.commit.d704aa2121a747d3970b2dcb5c4a929643810683
+    version: 0.6.1
 
