@@ -54,7 +54,7 @@ class InteropTest < Minitest::Test
       options = transfer_options
       outcome = OpenRsyncCrystalSsh::Transport.connect(options, :receiver,
         host: "example.org", ssh: stand_in(STAND_IN), sources: ["#{source}/"]) do |session|
-        Core::Receiver.new(session, options, dest).run
+        Core::Receiver.new(session, options, dest, sources: ["#{source}/"]).run
       end
 
       assert_equal 0, outcome.status, outcome.stderr
@@ -90,7 +90,7 @@ class InteropTest < Minitest::Test
       outcome = OpenRsyncCrystalSsh::Transport.connect(options, :receiver,
         host: "example.org", ssh: stand_in(STAND_IN), sources: ["#{source}/"],
         protocol: 31) do |session|
-        Core::Receiver.new(session, options, dest).run
+        Core::Receiver.new(session, options, dest, sources: ["#{source}/"]).run
         settled = session.protocol
       end
 
@@ -132,7 +132,7 @@ class InteropTest < Minitest::Test
       outcome = OpenRsyncCrystalSsh::Transport.connect(options, :receiver,
         host: "example.org", ssh: recording_stand_in(log), sources: ["#{source}/"],
         protocol: 31, protect_args: true) do |session|
-        Core::Receiver.new(session, options, dest).run
+        Core::Receiver.new(session, options, dest, sources: ["#{source}/"]).run
       end
 
       assert_equal 0, outcome.status, outcome.stderr
@@ -232,7 +232,7 @@ class InteropTest < Minitest::Test
       outcome = OpenRsyncCrystalSsh::Transport.connect(options, :receiver,
         host: "example.org", ssh: recording_stand_in(log), sources: ["#{source}/"],
         protocol: 31, inc_recurse: true) do |session|
-        Core::Receiver.new(session, options, dest).run
+        Core::Receiver.new(session, options, dest, sources: ["#{source}/"]).run
         chunked = session.inc_recurse?
       end
 
@@ -325,7 +325,7 @@ class InteropTest < Minitest::Test
       outcome = OpenRsyncCrystalSsh::Transport.connect(options, :receiver,
         host: "example.org", ssh: stand_in(STAND_IN), sources: ["#{source}/"],
         protocol: 27) do |session|
-        Core::Receiver.new(session, options, dest).run
+        Core::Receiver.new(session, options, dest, sources: ["#{source}/"]).run
         settled = session.checksum_algorithm.name
       end
 
@@ -358,7 +358,7 @@ class InteropTest < Minitest::Test
       options = transfer_options
       outcome = OpenRsyncCrystalSsh::Transport.connect(options, :receiver,
         host: "example.org", ssh: stand_in(STAND_IN), sources: ["#{spaced}/"]) do |session|
-        Core::Receiver.new(session, options, dest).run
+        Core::Receiver.new(session, options, dest, sources: ["#{spaced}/"]).run
       end
 
       assert_equal 0, outcome.status, outcome.stderr
@@ -554,7 +554,7 @@ class InteropTest < Minitest::Test
 
       pull = OpenRsyncCrystalSsh::Transport.connect(options, :receiver,
         host: host, ssh: ssh, sources: ["#{remote}/"]) do |session|
-        Core::Receiver.new(session, options, pulled).run
+        Core::Receiver.new(session, options, pulled, sources: ["#{remote}/"]).run
       end
       assert_equal 0, pull.status, pull.stderr
 
@@ -578,7 +578,7 @@ class InteropTest < Minitest::Test
 
       pull = OpenRsyncCrystalSsh::Transport.connect(options, :receiver,
         host: host, ssh: ssh, sources: ["#{remote}/"]) do |session|
-        Core::Receiver.new(session, options, pulled).run
+        Core::Receiver.new(session, options, pulled, sources: ["#{remote}/"]).run
       end
       assert_equal 0, pull.status, pull.stderr
 

@@ -11,5 +11,5 @@ require "./openrsync_crystal_ssh/transport"
 # back that child as the stream. Nothing here parses the protocol or picks
 # files: it carries bytes, forwards ssh's diagnostics and reports its status.
 module OpenRsyncCrystalSsh
-  VERSION = "0.1.0"
+  VERSION = "0.1.1"
 end

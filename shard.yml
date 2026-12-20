@@ -1,5 +1,5 @@
 name: openrsync-crystal-ssh
-version: 0.1.0
+version: 0.1.1
 
 description: |
   The ssh transport for openrsync-crystal-core: builds the remote rsync
@@ -16,7 +16,7 @@ license: ISC
 dependencies:
   openrsync-crystal-core:
     github: weirdbricks/openrsync-crystal-core
-    version: ~> 0.6.0
+    version: ~> 0.7.0
 
 development_dependencies:
   ameba:
