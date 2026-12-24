@@ -239,6 +239,8 @@ module OpenRsyncCrystalSsh
         # read a list it will never be sent. `--remove-source-files` makes this
         # side report per file, so its session frames what it writes as well
         # (`generator_messages`); the same option is on the peer's command line.
+        # `--write-batch` records this side's stream, so its session is built to
+        # be recorded (`recording`): the methods a replay can read are pinned.
         session = OpenRsyncCrystalCore::Session.new(
           OpenRsyncCrystalCore::Wire.new(transport), local_version: protocol,
           wants_compression: rsync.compress,
@@ -246,7 +248,8 @@ module OpenRsyncCrystalSsh
           compression_level_request: rsync.compress_level,
           inc_recurse_requested: transport.inc_recurse?,
           checksum_choice: rsync.checksum_choice,
-          generator_messages: rsync.removes_sources?)
+          generator_messages: rsync.removes_sources?,
+          recording: rsync.recording?)
         begin
           negotiate(transport, session, timeout)
           # Only a stream failure is the transport's to explain, so only that is
