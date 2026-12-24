@@ -272,6 +272,36 @@ class TransportTest < Minitest::Test
     assert_equal(-1, error.status)
   end
 
+  # A caller that is handed the transport before the handshake can stop the
+  # connect: terminating ssh ends the handshake's read, the connect raises
+  # instead of waiting for a peer that never answers, and the child is reaped
+  # with no process left behind.
+  def test_a_connect_stopped_before_the_handshake_reaps_ssh
+    pid_file = File.join(Dir.tempdir, "openrsync-ssh-stop-#{Random::Secure.hex(4)}")
+    script = "echo $$ > #{pid_file}; exec sleep 30"
+    begin
+      assert_raises(IO::Error) do
+        OpenRsyncCrystalSsh::Transport.connect(Core::Options.new, :sender,
+          host: "example.org", ssh: stand_in(script),
+          sink: "/tmp/openrsync-ssh-stop",
+          on_transport: ->(transport : OpenRsyncCrystalSsh::Transport) {
+            spawn do
+              sleep 200.milliseconds
+              transport.terminate
+            end
+            nil
+          }) do |session|
+          session.wire.read_int
+        end
+      end
+
+      pid = File.read(pid_file).strip.to_i64
+      refute Process.exists?(pid)
+    ensure
+      File.delete(pid_file) if File.exists?(pid_file)
+    end
+  end
+
   # ssh passes a remote command's exit code through verbatim, so a remote that
   # exits 255 cannot be told apart from ssh's own failure. It is reported as
   # `ConnectionFailure` (best-effort, by status), not silently as success.

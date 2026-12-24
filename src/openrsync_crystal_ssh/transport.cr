@@ -194,6 +194,13 @@ module OpenRsyncCrystalSsh
     # `protocol` is the version this side announces and therefore the ceiling
     # the handshake negotiates under; the default is the core's own.
     #
+    # `on_transport` receives the transport as soon as ssh is running, before
+    # the handshake, so a caller can stop a connect that has not reached the
+    # block yet: `#terminate` on that transport kills ssh, the handshake then
+    # fails with the stream error it sees, and `connect` closes and reaps the
+    # child as it does on every path. The caller's own signal handling decides
+    # what to do with that error; nothing here turns it into a success.
+    #
     # *inc_recurse* asks for a chunked file list and *protect_args* for
     # `--secluded-args`, and both are forwarded to the command line *and* to the
     # session or the stream, because a request either one only half honours is
@@ -215,11 +222,14 @@ module OpenRsyncCrystalSsh
                      protocol : Int32 = OpenRsyncCrystalCore::Session::DEFAULT_PROTOCOL,
                      inc_recurse : Bool = false,
                      protect_args : Bool = false,
+                     on_transport : Proc(Transport, Nil)? = nil,
                      &) : Outcome
       transport = open(rsync, mode, host: host, ssh: ssh, sources: sources,
         sink: sink, verbose: verbose, stderr_sink: stderr_sink,
         protocol: protocol, inc_recurse: inc_recurse, protect_args: protect_args)
       begin
+        on_transport.try(&.call(transport))
+
         # Every method the session has to know before it reads a byte comes from
         # the same record the peer's command line was built from. A chunked file
         # list is one decision with two halves, so it is read back off the
