@@ -236,9 +236,11 @@ module OpenRsyncCrystalSsh
         # transport rather than being asked a second time, and a checksum named
         # with `--checksum-choice` travels on the peer's command line instead of
         # through the name lists, which only works if this side knows not to
-        # read a list it will never be sent. `--remove-source-files` makes this
-        # side report per file, so its session frames what it writes as well
-        # (`generator_messages`); the same option is on the peer's command line.
+        # read a list it will never be sent. `--remove-source-files` makes a
+        # receiving side report per file, so its session frames what it writes
+        # as well (`generator_messages`); the same option is on the peer's
+        # command line. A sending side reports nothing, and below protocol 30 its
+        # peer reads it unframed.
         # `--write-batch` records this side's stream, so its session is built to
         # be recorded (`recording`): the methods a replay can read are pinned.
         session = OpenRsyncCrystalCore::Session.new(
@@ -248,7 +250,7 @@ module OpenRsyncCrystalSsh
           compression_level_request: rsync.compress_level,
           inc_recurse_requested: transport.inc_recurse?,
           checksum_choice: rsync.checksum_choice,
-          generator_messages: rsync.removes_sources?,
+          generator_messages: mode == :receiver && rsync.removes_sources?,
           recording: rsync.recording?)
         begin
           negotiate(transport, session, timeout)
