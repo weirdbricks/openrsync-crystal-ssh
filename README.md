@@ -155,7 +155,7 @@ OpenRsyncCrystalSsh::Transport.connect(options, :sender, host: "example.org",
 
 Crystal >= 1.21.0, and `ssh` on `PATH` (or named by `Options#program`). The
 test suite spawns stock `rsync` as the reference peer, so it must be on `PATH`
-too. The core dependency is pinned to a release line (`~> 0.7.0`) and recorded by
+too. The core dependency is pinned to a release line (`~> 0.7.2`) and recorded by
 `shard.lock`, so `shards install` keeps the two in step; `shards update
 openrsync-crystal-core` moves the core and rewrites the lock.
 
