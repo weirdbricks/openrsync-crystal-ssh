@@ -1,0 +1,145 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # The specs compare this port with a stock rsync, so its version is pinned:
+  # what they expect was measured against this one.
+  RSYNC_VERSION: 3.5.0
+  RSYNC_SHA256: c7ffd1ef653e99540f661e47cb00b7f9cad1ee6b972399b16f93d672656e0d33
+
+jobs:
+  quick:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: crystal-lang/install-crystal@v1
+        with:
+          crystal: 1.22.3
+
+      - name: Install shards
+        run: shards install --frozen
+
+      - name: Build ameba
+        run: crystal build lib/ameba/src/cli.cr -o lib/ameba/bin/ameba
+
+      - name: Format
+        run: crystal tool format --check src spec
+
+      - name: Lint
+        run: lib/ameba/bin/ameba --no-color
+
+      # The compiler's warnings, deprecations included, for each entry point
+      # of .githooks/pre-commit. Keep the two lists the same.
+      - name: Warnings
+        run: |
+          for entry in src/openrsync_crystal_ssh.cr spec/all_spec.cr; do
+            crystal build --no-codegen --warnings all --exclude-warnings lib --error-on-warnings "$entry" -o /dev/null
+          done
+
+  # The whole spec suite in one job: it takes well under a minute, so it is
+  # not split into shards.
+  specs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: crystal-lang/install-crystal@v1
+        with:
+          crystal: 1.22.3
+
+      - name: Install libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y acl attr libacl1-dev libattr1-dev liblz4-dev \
+            libssl-dev libxxhash-dev libzstd-dev zlib1g-dev
+
+      - name: Cache stock rsync
+        id: rsync
+        uses: actions/cache@v6
+        with:
+          path: ~/rsync
+          key: rsync-${{ runner.os }}-24.04-${{ env.RSYNC_SHA256 }}
+
+      - name: Build stock rsync
+        if: steps.rsync.outputs.cache-hit != 'true'
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -fsSLO "https://download.samba.org/pub/rsync/src/rsync-$RSYNC_VERSION.tar.gz"
+          echo "$RSYNC_SHA256  rsync-$RSYNC_VERSION.tar.gz" | sha256sum -c
+          tar xf "rsync-$RSYNC_VERSION.tar.gz"
+          cd "rsync-$RSYNC_VERSION"
+          ./configure --disable-md2man --prefix="$HOME/rsync"
+          make -j"$(nproc)"
+          make install
+
+      # Some specs call rsync by name and some peers are started with the
+      # default path, so it takes the place of the runner's own.
+      - name: Use stock rsync
+        run: |
+          sudo install -m 755 "$HOME/rsync/bin/rsync" /usr/bin/rsync
+          rsync --version | head -1 | grep -F "$RSYNC_VERSION"
+
+      - name: Install shards
+        run: shards install --frozen
+
+      # The real-ssh specs (spec/real_ssh_spec.cr and the ssh shard's
+      # interop_spec.cr) run over a real ssh session to this runner. The key is
+      # made here for this run only and authorises the runner's own user.
+      - name: Start sshd and authorise a throwaway key
+        run: |
+          mkdir -p "$RUNNER_TEMP/ssh"
+          ssh-keygen -q -t ed25519 -N '' -f "$RUNNER_TEMP/ssh/id_ed25519"
+          mkdir -p "$HOME/.ssh"
+          chmod 700 "$HOME/.ssh"
+          cat "$RUNNER_TEMP/ssh/id_ed25519.pub" >> "$HOME/.ssh/authorized_keys"
+          chmod 600 "$HOME/.ssh/authorized_keys"
+          sudo systemctl start ssh
+          user="$(id -un)"
+          ssh -i "$RUNNER_TEMP/ssh/id_ed25519" -o IdentitiesOnly=yes -o BatchMode=yes \
+            -o StrictHostKeyChecking=accept-new "$user@127.0.0.1" true
+          {
+            echo "OPENRSYNC_SSH_HOST=$user@127.0.0.1"
+            echo "OPENRSYNC_SSH_IDENTITY=$RUNNER_TEMP/ssh/id_ed25519"
+            echo "OPENRSYNC_SSH_PATH=/tmp"
+          } >> "$GITHUB_ENV"
+
+      # The specs are built once and run from the repo root. A tmpfs keeps any
+      # 64-bit time; ext4 clamps them and those specs skip. It is a mount of
+      # its own because some specs need a second filesystem beside /dev/shm.
+      - name: Specs
+        run: |
+          sudo mkdir /specs
+          sudo mount -t tmpfs -o mode=1777 tmpfs /specs
+          crystal build spec/all_spec.cr -o "$RUNNER_TEMP/all_spec"
+          TMPDIR=/specs "$RUNNER_TEMP/all_spec"
+
+  # The one check to require in branch protection: it passes only if the quick
+  # job and the specs job succeeded (skipped and cancelled count as failure).
+  ci-ok:
+    needs: [quick, specs]
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Every needed job succeeded
+        env:
+          QUICK: ${{ needs.quick.result }}
+          SPECS: ${{ needs.specs.result }}
+        run: |
+          echo "quick: $QUICK"
+          echo "specs: $SPECS"
+          test "$QUICK" = success && test "$SPECS" = success
