@@ -2,7 +2,11 @@ version: 2.0
 shards:
   ameba:
     git: https://github.com/crystal-ameba/ameba.git
-    version: 1.7.0
+    version: 1.7.1
+
+  beryl:
+    git: https://github.com/amberframework/beryl.git
+    version: 0.2.14+git.commit.eb0a5eb6a8451dc29e582e73df839934a12eb53c
 
   minitest:
     git: https://github.com/weirdbricks/minitest.cr.git
@@ -10,5 +14,9 @@ shards:
 
   openrsync-crystal-core:
     git: https://github.com/weirdbricks/openrsync-crystal-core.git
-    version: 0.7.2
+    version: 0.8.0
+
+  zstd:
+    git: https://github.com/weirdbricks/zstd.cr.git
+    version: 0.2.0+git.commit.3fddf08794cc8fce0890e83688ab3f0946cb3e94
 
