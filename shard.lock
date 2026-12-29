@@ -14,9 +14,9 @@ shards:
 
   openrsync-crystal-core:
     git: https://github.com/weirdbricks/openrsync-crystal-core.git
-    version: 0.8.0
+    version: 0.8.2
 
   zstd:
     git: https://github.com/weirdbricks/zstd.cr.git
-    version: 0.2.0+git.commit.3fddf08794cc8fce0890e83688ab3f0946cb3e94
+    version: 0.2.3+git.commit.4e45e4a11749529e6e13c307b63656202299bfec
 
