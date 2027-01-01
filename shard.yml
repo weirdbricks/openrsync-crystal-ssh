@@ -1,5 +1,5 @@
 name: openrsync-crystal-ssh
-version: 0.1.4
+version: 0.1.5
 
 description: |
   The ssh transport for openrsync-crystal-core: builds the remote rsync
