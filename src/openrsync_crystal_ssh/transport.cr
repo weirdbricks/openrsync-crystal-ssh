@@ -248,6 +248,7 @@ module OpenRsyncCrystalSsh
           wants_compression: rsync.compress,
           compression_choice: rsync.compress_choice,
           compression_level_request: rsync.compress_level,
+          compression_workers: rsync.compress_workers,
           inc_recurse_requested: transport.inc_recurse?,
           checksum_choice: rsync.checksum_choice,
           generator_messages: mode == :receiver && rsync.removes_sources?,

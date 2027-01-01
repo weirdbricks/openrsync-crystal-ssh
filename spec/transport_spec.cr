@@ -248,6 +248,40 @@ class TransportTest < Minitest::Test
     assert OpenRsyncCrystalSsh::Outcome.new(255, "").ssh_failed?
   end
 
+  # The zstd worker count is a local knob: it never travels on the wire or on
+  # the peer's command line, so the session `connect` builds is the only place
+  # it can be observed. A peer that answers the opening exchange and exits lets
+  # the spec look at that session without running a transfer.
+  def test_connect_forwards_the_zstd_worker_count_to_the_session
+    script = "dd bs=4 count=1 of=/dev/null 2>/dev/null; " \
+             "printf '\\037\\000\\000\\000\\000\\000\\000\\000'"
+    workers = 0
+    outcome = OpenRsyncCrystalSsh::Transport.connect(
+      Core::Options.new(compress: true, compress_workers: 4), :sender,
+      host: "example.org", ssh: stand_in(script),
+      sink: "/tmp/openrsync-ssh-workers") do |session|
+      workers = session.compression_workers
+    end
+
+    assert_equal 0, outcome.status, outcome.stderr
+    assert_equal 4, workers
+  end
+
+  def test_connect_defaults_the_zstd_worker_count_to_one
+    script = "dd bs=4 count=1 of=/dev/null 2>/dev/null; " \
+             "printf '\\037\\000\\000\\000\\000\\000\\000\\000'"
+    workers = 0
+    outcome = OpenRsyncCrystalSsh::Transport.connect(
+      Core::Options.new(compress: true), :sender,
+      host: "example.org", ssh: stand_in(script),
+      sink: "/tmp/openrsync-ssh-workers-default") do |session|
+      workers = session.compression_workers
+    end
+
+    assert_equal 0, outcome.status, outcome.stderr
+    assert_equal 1, workers
+  end
+
   # The stand-in program: `/bin/sh -c <body> stand-in`, followed by the argv the
   # core built for it. That is what ssh does with a remote command, so the body
   # sees the host in $1 and can act on it.
