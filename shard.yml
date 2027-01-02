@@ -16,7 +16,7 @@ license: ISC
 dependencies:
   openrsync-crystal-core:
     github: weirdbricks/openrsync-crystal-core
-    version: ~> 0.8.0
+    version: ~> 0.8.5
 
 development_dependencies:
   ameba:
